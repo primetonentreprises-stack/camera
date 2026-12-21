@@ -4,19 +4,20 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.hardware.camera2.CaptureRequest
-import android.hardware.camera2.CameraCharacteristics
 import android.util.Size
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.MediaStore
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -62,6 +63,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -84,6 +87,10 @@ class MainActivity : ComponentActivity() {
     private var statusText by mutableStateOf("Starting camera…")
     private var lastSavedText by mutableStateOf("Videos save to Movies / AIHDRVideo")
     private var permissionText by mutableStateOf<String?>(null)
+    private var cameraReady by mutableStateOf(false)
+    private var finishing by mutableStateOf(false)
+    private var showStatus by mutableStateOf(true)
+    private var qualityLabel by mutableStateOf<String?>(null)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -92,11 +99,36 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         ) {
             permissionText = null
-            startCamera()
+            when {
+                !cameraReady -> startCamera()
+                canSaveVideos() -> showReady()
+                else -> showProblem("Storage permission is needed to save videos. Allow it in Settings.")
+            }
         } else {
             permissionText = "Camera permission is required to use the video camera."
-            statusText = "Camera permission needed"
+            showProblem("Camera permission needed")
         }
+    }
+
+    private fun showReady() {
+        statusText = "Ready"
+        showStatus = false
+    }
+
+    private fun showProblem(message: String) {
+        statusText = message
+        showStatus = true
+    }
+
+    /** Android 9 and older need a runtime permission to write to shared storage. */
+    private fun canSaveVideos(): Boolean =
+        Build.VERSION.SDK_INT > Build.VERSION_CODES.P ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun keepScreenOn(on: Boolean) {
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -109,6 +141,9 @@ class MainActivity : ComponentActivity() {
                     status = statusText,
                     savedInfo = lastSavedText,
                     permissionMessage = permissionText,
+                    showStatus = showStatus,
+                    canRecord = cameraReady && !finishing,
+                    qualityLabel = qualityLabel,
                     onRecordClick = { toggleRecording() },
                     onPermissionClick = { requestPermissionsIfNeeded() }
                 )
@@ -125,6 +160,7 @@ class MainActivity : ComponentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             missing += Manifest.permission.RECORD_AUDIO
         }
+        if (!canSaveVideos()) missing += Manifest.permission.WRITE_EXTERNAL_STORAGE
         if (missing.isEmpty()) startCamera() else permissionLauncher.launch(missing.toTypedArray())
     }
 
@@ -176,8 +212,8 @@ class MainActivity : ComponentActivity() {
 
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
-                        QualitySelector.from(
-                            Quality.FHD,
+                        QualitySelector.fromOrderedList(
+                            listOf(Quality.FHD, Quality.HD, Quality.SD),
                             FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
                         )
                     )
@@ -226,37 +262,51 @@ class MainActivity : ComponentActivity() {
                 videoCapture = capture
                 exposureAnalysis = analysis
 
-                val aeLockAvailable = Camera2CameraInfo.from(boundCamera.cameraInfo)
-                    .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
-                val enhancementLabel = "Computational metering"
-                if (aeLockAvailable) {
+                val supported = Recorder.getVideoCapabilities(boundCamera.cameraInfo)
+                    .getSupportedQualities(DynamicRange.SDR)
+                qualityLabel = when {
+                    Quality.FHD in supported -> "FHD"
+                    Quality.HD in supported -> "HD"
+                    Quality.SD in supported -> "SD"
+                    else -> null
+                }
+
+                if (boundCamera.cameraInfo.exposureState.isExposureCompensationSupported) {
                     val controller = ExposureStabilityController(
                         boundCamera,
                         ContextCompat.getMainExecutor(this)
                     )
                     exposureControllerRef.set(controller)
                     analysis.setAnalyzer(cameraExecutor, controller)
-                    statusText = "Ready · ${enhancementLabel} · Exposure stability · 50 Hz"
                 } else {
                     exposureControllerRef.set(null)
                     analysis.setAnalyzer(cameraExecutor) { image -> image.close() }
-                    statusText = "Ready · ${enhancementLabel} · Auto exposure · 50 Hz"
                 }
+                cameraReady = true
+                showReady()
             } catch (e: Exception) {
-                statusText = "Camera unavailable: ${e.localizedMessage ?: "unknown error"}"
+                cameraReady = false
+                showProblem("Camera unavailable: ${e.localizedMessage ?: "unknown error"}")
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun toggleRecording() {
-        if (recordingState) {
-            activeRecording?.stop()
+        val current = activeRecording
+        if (current != null) {
+            finishing = true
             statusText = "Finishing video…"
+            current.stop()
             return
         }
         val capture = videoCapture
         if (capture == null) {
-            statusText = "Camera is still starting. Please wait."
+            showProblem("Camera is still starting. Please wait.")
+            return
+        }
+        if (!canSaveVideos()) {
+            showProblem("Storage permission is needed to save videos.")
+            permissionLauncher.launch(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE))
             return
         }
         try {
@@ -264,7 +314,13 @@ class MainActivity : ComponentActivity() {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, name)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/AIHDRVideo")
+                if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/AIHDRVideo")
+                } else {
+                    // RELATIVE_PATH does not exist before Android 10.
+                    @Suppress("DEPRECATION")
+                    put(MediaStore.Video.Media.DATA, File(legacyVideoFolder(), name).absolutePath)
+                }
             }
             val output = MediaStoreOutputOptions.Builder(
                 contentResolver,
@@ -275,21 +331,31 @@ class MainActivity : ComponentActivity() {
             val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (hasAudio) pending = pending.withAudioEnabled()
 
+            keepScreenOn(true)
             activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
                         recordingState = true
-                        statusText = "Recording · Full HD target · Computational metering"
+                        statusText = listOfNotNull("Recording", qualityLabel).joinToString(" · ")
                     }
                     is VideoRecordEvent.Finalize -> {
                         recordingState = false
                         activeRecording = null
-                        if (event.hasError()) {
-                            statusText = "Recording failed: ${event.error}"
-                            lastSavedText = "The video may not have been saved."
-                        } else {
-                            statusText = "Ready · Computational metering · Exposure stability · 50 Hz"
-                            lastSavedText = "Last video saved to Movies / AIHDRVideo"
+                        finishing = false
+                        keepScreenOn(false)
+                        when {
+                            !event.hasError() -> {
+                                showReady()
+                                lastSavedText = "Last video saved to Movies / AIHDRVideo"
+                            }
+                            wasSavedDespiteError(event) -> {
+                                showProblem("Recording stopped early")
+                                lastSavedText = "The part recorded so far was saved to Movies / AIHDRVideo"
+                            }
+                            else -> {
+                                showProblem("Recording failed (error ${event.error})")
+                                lastSavedText = "The video was not saved."
+                            }
                         }
                     }
                     else -> Unit
@@ -297,8 +363,27 @@ class MainActivity : ComponentActivity() {
             }
         } catch (e: Exception) {
             recordingState = false
-            statusText = "Could not start recording: ${e.localizedMessage ?: "unknown error"}"
+            finishing = false
+            keepScreenOn(false)
+            showProblem("Could not start recording: ${e.localizedMessage ?: "unknown error"}")
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyVideoFolder(): File {
+        val movies = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val folder = File(movies, "AIHDRVideo")
+        if (!folder.isDirectory && !folder.mkdirs()) throw IOException("could not create the video folder")
+        return folder
+    }
+
+    /** Leaving the app or filling the storage ends a recording but keeps what was filmed. */
+    private fun wasSavedDespiteError(event: VideoRecordEvent.Finalize): Boolean {
+        val endedEarly = event.error == VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE ||
+            event.error == VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE
+        return endedEarly &&
+            event.outputResults.outputUri != Uri.EMPTY &&
+            event.recordingStats.numBytesRecorded > 0L
     }
 
     fun setPreviewView(view: PreviewView) {
@@ -321,6 +406,9 @@ private fun VideoCameraScreen(
     status: String,
     savedInfo: String,
     permissionMessage: String?,
+    showStatus: Boolean,
+    canRecord: Boolean,
+    qualityLabel: String?,
     onRecordClick: () -> Unit,
     onPermissionClick: () -> Unit
 ) {
@@ -375,12 +463,20 @@ private fun VideoCameraScreen(
                 ) {
                     Box(
                         Modifier.size(7.dp).background(
-                            if (isRecording) Color(0xFFFF5148) else Color(0xFF76D7A0),
+                            when {
+                                isRecording -> Color(0xFFFF5148)
+                                canRecord -> Color(0xFF76D7A0)
+                                else -> Color(0xFF9E9E9E)
+                            },
                             CircleShape
                         )
                     )
                     Text(
-                        if (isRecording) "RECORDING" else "READY",
+                        when {
+                            isRecording -> "RECORDING"
+                            canRecord -> "READY"
+                            else -> "NOT READY"
+                        },
                         color = Color.White,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -395,7 +491,7 @@ private fun VideoCameraScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                listOf("FHD", "30 FPS", "50 Hz").forEach { label ->
+                listOfNotNull(qualityLabel, "50 Hz").forEach { label ->
                     Text(
                         label,
                         color = Color.White,
@@ -421,16 +517,15 @@ private fun VideoCameraScreen(
                 verticalArrangement = Arrangement.spacedBy(13.dp)
             ) {
                 Text(
-                    if (isRecording) status else "NATURAL VIDEO  ·  AUTO EXPOSURE",
-                    color = if (isRecording) Color(0xFFFF8A80) else Color(0xFFE2E2E2),
+                    if (isRecording || showStatus) status else "NATURAL VIDEO  ·  AUTO EXPOSURE",
+                    color = if (isRecording || showStatus) Color(0xFFFF8A80) else Color(0xFFE2E2E2),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     letterSpacing = 1.1.sp
                 )
                 Button(
                     onClick = onRecordClick,
-                    enabled = permissionMessage == null &&
-                        (status.startsWith("Ready") || status.startsWith("Recording") || status.startsWith("Finishing")),
+                    enabled = permissionMessage == null && canRecord,
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFFF4F4F4),

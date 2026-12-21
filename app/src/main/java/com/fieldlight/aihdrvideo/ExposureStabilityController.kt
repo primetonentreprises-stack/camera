@@ -5,8 +5,45 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
-import kotlin.math.max
+import kotlin.math.pow
+
+/**
+ * Decides which way exposure should be nudged: -1 darker, 0 neutral, 1 brighter.
+ *
+ * Every rule for brightening the picture asks what the frame would look like
+ * after the change. Without that, darkening removes the clipping that caused it,
+ * the change is undone, the clipping returns, and brightness pulses on video.
+ */
+internal class ExposureDecision(stepEv: Double) {
+    // Approximate change in displayed brightness caused by one step.
+    private val stepGain = 2.0.pow(stepEv.coerceIn(0.05, 1.0) / 2.2)
+
+    /** Luma that would reach [NEAR_CLIP] if exposure rose by one step, less a margin. */
+    val wouldClipLuma: Int =
+        (BLACK + (NEAR_CLIP - BLACK) / stepGain - 5.0).toInt()
+
+    private val releaseLiftMean = BLACK + (DARK_SUBJECT - BLACK) * stepGain + 8.0
+
+    fun direction(
+        current: Int,
+        centerMean: Double,
+        nearClipFraction: Double,
+        wouldClipFraction: Double
+    ): Int = when {
+        current < 0 -> if (wouldClipFraction < 0.08) 0 else -1
+        current > 0 -> if (nearClipFraction > 0.10 || centerMean > releaseLiftMean) 0 else 1
+        nearClipFraction > 0.10 -> -1
+        centerMean < DARK_SUBJECT && wouldClipFraction < 0.06 -> 1
+        else -> 0
+    }
+
+    companion object {
+        private const val BLACK = 16.0
+        private const val DARK_SUBJECT = 100.0
+        // Video-range YUV commonly tops out near 235, not 255.
+        const val NEAR_CLIP = 230
+    }
+}
 
 /**
  * Exposure controller for 8-bit YUV preview frames. Android YUV luma is normally
@@ -18,9 +55,12 @@ internal class ExposureStabilityController(
     private val mainExecutor: Executor
 ) : ImageAnalysis.Analyzer {
 
-    private val requestInFlight = AtomicBoolean(false)
     private val compensationInFlight = AtomicBoolean(false)
     private val compensationRange = camera.cameraInfo.exposureState.exposureCompensationRange
+
+    private val decision = ExposureDecision(
+        camera.cameraInfo.exposureState.exposureCompensationStep.toDouble()
+    )
 
     private var candidateCompensation = 0
     private var candidateFrames = 0
@@ -69,16 +109,11 @@ internal class ExposureStabilityController(
             if (count == 0) return
 
             val centerMean = if (centerCount > 0) centerSum.toDouble() / centerCount else 110.0
-            // Video-range YUV commonly tops out near 235, not 255.
-            val nearClipFraction = histogram.slice(230..255).sum().toDouble() / count
-            // Meter the central subject region separately from the bright background.
-            // A modest +1/3 EV lift can help a backlit central subject without lifting every shadow.
-            // Cancel that lift when the sky/highlights are already near clipping.
-            val desiredCompensation = when {
-                nearClipFraction > 0.10 -> -1
-                centerMean < 100.0 && nearClipFraction < 0.06 -> 1
-                else -> 0
-            }.coerceIn(compensationRange.lower, compensationRange.upper)
+            val nearClipFraction = fractionAtOrAbove(histogram, ExposureDecision.NEAR_CLIP, count)
+            val wouldClipFraction = fractionAtOrAbove(histogram, decision.wouldClipLuma, count)
+            val desiredCompensation = decision.direction(
+                currentCompensation, centerMean, nearClipFraction, wouldClipFraction
+            ).coerceIn(compensationRange.lower, compensationRange.upper)
 
             if (desiredCompensation != currentCompensation) {
                 if (desiredCompensation == candidateCompensation) candidateFrames++
@@ -99,11 +134,23 @@ internal class ExposureStabilityController(
         }
     }
 
+    private fun fractionAtOrAbove(histogram: IntArray, luma: Int, count: Int): Double {
+        var total = 0
+        for (value in luma..255) total += histogram[value]
+        return total.toDouble() / count
+    }
+
     private fun applyExposureCompensation(index: Int) {
         if (!compensationInFlight.compareAndSet(false, true)) return
         try {
-            camera.cameraControl.setExposureCompensationIndex(index).addListener({
-                currentCompensation = index
+            val request = camera.cameraControl.setExposureCompensationIndex(index)
+            request.addListener({
+                try {
+                    request.get()
+                    currentCompensation = index
+                } catch (_: Exception) {
+                    // Rejected or cancelled: the camera kept its previous setting.
+                }
                 compensationInFlight.set(false)
             }, mainExecutor)
         } catch (_: Exception) {
