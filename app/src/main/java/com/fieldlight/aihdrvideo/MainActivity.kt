@@ -10,17 +10,24 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.OrientationEventListener
+import android.view.Surface as DisplaySurface
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.CameraEffect
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
+import androidx.camera.core.ExtendableBuilder
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.media3.effect.Media3Effect
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -32,6 +39,7 @@ import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.camera.core.Camera
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +59,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -91,6 +100,30 @@ class MainActivity : ComponentActivity() {
     private var finishing by mutableStateOf(false)
     private var showStatus by mutableStateOf(true)
     private var qualityLabel by mutableStateOf<String?>(null)
+    private var lookOn by mutableStateOf(true)
+    private var lookAvailable by mutableStateOf(true)
+    private var stabilized by mutableStateOf(false)
+    private var phoneInfo by mutableStateOf("")
+
+    private var lookEffect: Media3Effect? = null
+    private var smartTone: SmartToneEffect? = null
+
+    // The screen is locked to portrait, so tell the recorder which way the phone
+    // is held. Otherwise videos filmed sideways play back rotated.
+    private val orientationListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN || activeRecording != null) return
+                val rotation = when (orientation) {
+                    in 60..120 -> DisplaySurface.ROTATION_270
+                    in 240..300 -> DisplaySurface.ROTATION_90
+                    in 0..30, in 330..359 -> DisplaySurface.ROTATION_0
+                    else -> return
+                }
+                videoCapture?.let { if (it.targetRotation != rotation) it.targetRotation = rotation }
+            }
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -144,6 +177,11 @@ class MainActivity : ComponentActivity() {
                     showStatus = showStatus,
                     canRecord = cameraReady && !finishing,
                     qualityLabel = qualityLabel,
+                    stabilized = stabilized,
+                    lookOn = lookOn,
+                    lookAvailable = lookAvailable,
+                    phoneInfo = phoneInfo,
+                    onLookClick = { toggleLook() },
                     onRecordClick = { toggleRecording() },
                     onPermissionClick = { requestPermissionsIfNeeded() }
                 )
@@ -164,103 +202,168 @@ class MainActivity : ComponentActivity() {
         if (missing.isEmpty()) startCamera() else permissionLauncher.launch(missing.toTypedArray())
     }
 
+    private fun <T> requestCaptureQuality(builder: ExtendableBuilder<T>) {
+        // Unsupported modes are ignored by camera implementations.
+        Camera2Interop.Extender(builder)
+            // Kenya uses 50 Hz mains lighting; this reduces light flicker.
+            .setCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+            )
+            // Avoid aggressive ISP edge enhancement that can create coloured
+            // halos along rooflines, tree branches and other high-contrast edges.
+            .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+            .setCaptureRequestOption(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            )
+            .setCaptureRequestOption(
+                CaptureRequest.HOT_PIXEL_MODE,
+                CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+            )
+            .setCaptureRequestOption(
+                CaptureRequest.SHADING_MODE,
+                CaptureRequest.SHADING_MODE_HIGH_QUALITY
+            )
+            .setCaptureRequestOption(
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+            )
+            .setCaptureRequestOption(
+                CaptureRequest.TONEMAP_MODE,
+                CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+            )
+    }
+
+    /** Stops the camera and starts it again with the requested features. */
+    private fun bindCamera(
+        provider: ProcessCameraProvider,
+        info: CameraInfo,
+        withLook: Boolean,
+        stabilize: Boolean
+    ): Camera {
+        provider.unbindAll()
+        releaseLook()
+
+        val previewStabilization = stabilize &&
+            Preview.getPreviewCapabilities(info).isStabilizationSupported
+        val previewBuilder = Preview.Builder()
+        requestCaptureQuality(previewBuilder)
+        if (previewStabilization) previewBuilder.setPreviewStabilizationEnabled(true)
+        val preview = previewBuilder.build()
+        previewView?.let { preview.setSurfaceProvider(it.surfaceProvider) }
+
+        val recorder = Recorder.Builder()
+            .setQualitySelector(
+                QualitySelector.fromOrderedList(
+                    listOf(Quality.FHD, Quality.HD, Quality.SD),
+                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                )
+            )
+            .build()
+        val videoBuilder = VideoCapture.Builder(recorder)
+        requestCaptureQuality(videoBuilder)
+        val videoStabilization = stabilize &&
+            Recorder.getVideoCapabilities(info).isStabilizationSupported
+        if (videoStabilization) videoBuilder.setVideoStabilizationEnabled(true)
+        val capture = videoBuilder.build()
+
+        val analysis = ImageAnalysis.Builder()
+            .setTargetResolution(Size(320, 240))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+
+        val group = UseCaseGroup.Builder()
+            .addUseCase(preview)
+            .addUseCase(capture)
+            .addUseCase(analysis)
+        if (withLook) group.addEffect(createLook())
+
+        val bound = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
+        previewUseCase = preview
+        videoCapture = capture
+        exposureAnalysis = analysis
+        stabilized = previewStabilization || videoStabilization
+        return bound
+    }
+
+    private fun createLook(): Media3Effect {
+        val tone = SmartToneEffect().apply { enabled = lookOn }
+        lateinit var effect: Media3Effect
+        effect = Media3Effect(
+            this,
+            CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+            ContextCompat.getMainExecutor(this)
+        ) {
+            // The graphics chip refused the look: carry on with the plain camera.
+            if (lookEffect === effect && !isDestroyed) {
+                lookAvailable = false
+                startCamera()
+            }
+        }
+        effect.setEffects(listOf(tone))
+        lookEffect = effect
+        smartTone = tone
+        return effect
+    }
+
+    private fun releaseLook() {
+        val effect = lookEffect
+        lookEffect = null
+        smartTone = null
+        try {
+            effect?.close()
+        } catch (_: Exception) {
+            // Already closed.
+        }
+    }
+
+    private fun toggleLook() {
+        lookOn = !lookOn
+        smartTone?.enabled = lookOn
+    }
+
+    /** Tries every feature first, then drops what this phone cannot combine. */
+    private fun bindBestAvailable(provider: ProcessCameraProvider): Camera {
+        val info = CameraSelector.DEFAULT_BACK_CAMERA.filter(provider.availableCameraInfos).first()
+        val attempts = listOf(true to true, true to false, false to true, false to false)
+            .filter { (look, _) -> lookAvailable || !look }
+        var failure: Exception? = null
+        for ((look, stabilize) in attempts) {
+            try {
+                val bound = bindCamera(provider, info, look, stabilize)
+                if (!look) lookAvailable = false
+                return bound
+            } catch (e: Exception) {
+                failure = e
+            }
+        }
+        throw failure ?: IllegalStateException("no usable camera")
+    }
+
+    private fun describePhone(info: CameraInfo): String {
+        val video = Recorder.getVideoCapabilities(info)
+        val sdr = video.getSupportedQualities(DynamicRange.SDR)
+        fun yesNo(value: Boolean) = if (value) "yes" else "no"
+        return listOf(
+            "${Build.MANUFACTURER} ${Build.MODEL}",
+            "Android ${Build.VERSION.RELEASE}",
+            "4K video: ${yesNo(Quality.UHD in sdr)}",
+            "Full HD video: ${yesNo(Quality.FHD in sdr)}",
+            "10-bit HDR video: ${yesNo(DynamicRange.HLG_10_BIT in video.supportedDynamicRanges)}",
+            "Stabilisation in use: ${yesNo(stabilized)}",
+            "Smart tone: ${if (lookAvailable) "available" else "not available"}"
+        ).joinToString("\n")
+    }
+
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             try {
-                val provider = future.get()
-                // Kenya uses 50 Hz mains lighting. Request 50 Hz AE anti-banding
-                // on both preview and encoded video use cases to reduce light flicker.
-                val previewBuilder = Preview.Builder()
-                val previewExtender = Camera2Interop.Extender(previewBuilder)
-                previewExtender.setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
-                )
-                // Avoid aggressive ISP edge enhancement that can create coloured
-                // halos along rooflines, tree branches and other high-contrast edges.
-                previewExtender.setCaptureRequestOption(
-                    CaptureRequest.EDGE_MODE,
-                    CaptureRequest.EDGE_MODE_FAST
-                )
-                // Ask the device ISP for its higher-quality per-frame processing.
-                // Unsupported modes are ignored by camera implementations.
-                previewExtender.setCaptureRequestOption(
-                    CaptureRequest.NOISE_REDUCTION_MODE,
-                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                )
-                previewExtender.setCaptureRequestOption(
-                    CaptureRequest.HOT_PIXEL_MODE,
-                    CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
-                )
-                previewExtender.setCaptureRequestOption(
-                    CaptureRequest.SHADING_MODE,
-                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
-                )
-                previewExtender.setCaptureRequestOption(
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
-                )
-                previewExtender.setCaptureRequestOption(
-                    CaptureRequest.TONEMAP_MODE,
-                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
-                )
-                val preview = previewBuilder.build()
-                previewUseCase = preview
-                val view = previewView
-                if (view != null) preview.setSurfaceProvider(view.surfaceProvider)
-
-                val recorder = Recorder.Builder()
-                    .setQualitySelector(
-                        QualitySelector.fromOrderedList(
-                            listOf(Quality.FHD, Quality.HD, Quality.SD),
-                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-                        )
-                    )
-                    .build()
-                val videoBuilder = VideoCapture.Builder(recorder)
-                Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
-                )
-                Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
-                    CaptureRequest.EDGE_MODE,
-                    CaptureRequest.EDGE_MODE_FAST
-                )
-                Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
-                    CaptureRequest.NOISE_REDUCTION_MODE,
-                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                )
-                Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
-                    CaptureRequest.HOT_PIXEL_MODE,
-                    CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
-                )
-                Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
-                    CaptureRequest.SHADING_MODE,
-                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
-                )
-                Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
-                )
-                Camera2Interop.Extender(videoBuilder).setCaptureRequestOption(
-                    CaptureRequest.TONEMAP_MODE,
-                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
-                )
-                val capture = videoBuilder.build()
-                val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(320, 240))
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-                provider.unbindAll()
-                // Preserve native camera colour while computational metering
-                // stabilizes exposure and white balance.
-                val boundCamera = provider.bindToLifecycle(
-                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture, analysis
-                )
+                val boundCamera = bindBestAvailable(future.get())
+                val analysis = checkNotNull(exposureAnalysis)
                 camera = boundCamera
-                videoCapture = capture
-                exposureAnalysis = analysis
+                phoneInfo = describePhone(boundCamera.cameraInfo)
 
                 val supported = Recorder.getVideoCapabilities(boundCamera.cameraInfo)
                     .getSupportedQualities(DynamicRange.SDR)
@@ -391,10 +494,21 @@ class MainActivity : ComponentActivity() {
         previewUseCase?.setSurfaceProvider(view.surfaceProvider)
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (orientationListener.canDetectOrientation()) orientationListener.enable()
+    }
+
+    override fun onStop() {
+        orientationListener.disable()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         activeRecording?.stop()
         exposureAnalysis?.clearAnalyzer()
         exposureControllerRef.set(null)
+        releaseLook()
         cameraExecutor.shutdown()
         super.onDestroy()
     }
@@ -409,10 +523,16 @@ private fun VideoCameraScreen(
     showStatus: Boolean,
     canRecord: Boolean,
     qualityLabel: String?,
+    stabilized: Boolean,
+    lookOn: Boolean,
+    lookAvailable: Boolean,
+    phoneInfo: String,
+    onLookClick: () -> Unit,
     onRecordClick: () -> Unit,
     onPermissionClick: () -> Unit
 ) {
     val context = LocalContext.current
+    var showInfo by remember { mutableStateOf(false) }
     Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
         Box(Modifier.fillMaxSize()) {
             AndroidView(
@@ -491,7 +611,7 @@ private fun VideoCameraScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                listOfNotNull(qualityLabel, "50 Hz").forEach { label ->
+                listOfNotNull(qualityLabel, "50 Hz", if (stabilized) "STEADY" else null).forEach { label ->
                     Text(
                         label,
                         color = Color.White,
@@ -503,6 +623,29 @@ private fun VideoCameraScreen(
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                 }
+                Text(
+                    "INFO",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.7.sp,
+                    modifier = Modifier
+                        .background(Color(0x99000000), RoundedCornerShape(8.dp))
+                        .clickable { showInfo = !showInfo }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+            if (showInfo) {
+                Text(
+                    phoneInfo.ifEmpty { "Camera is still starting" },
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    lineHeight = 22.sp,
+                    modifier = Modifier.align(Alignment.Center)
+                        .background(Color(0xE6000000), RoundedCornerShape(14.dp))
+                        .clickable { showInfo = false }
+                        .padding(horizontal = 22.dp, vertical = 18.dp)
+                )
             }
 
             Column(
@@ -522,6 +665,24 @@ private fun VideoCameraScreen(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     letterSpacing = 1.1.sp
+                )
+                Text(
+                    when {
+                        !lookAvailable -> "SMART TONE NOT AVAILABLE"
+                        lookOn -> "SMART TONE ON"
+                        else -> "SMART TONE OFF"
+                    },
+                    color = if (lookOn && lookAvailable) Color.Black else Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp,
+                    modifier = Modifier
+                        .background(
+                            if (lookOn && lookAvailable) Color(0xFFFFD54F) else Color(0x66000000),
+                            RoundedCornerShape(18.dp)
+                        )
+                        .clickable(enabled = lookAvailable, onClick = onLookClick)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 )
                 Button(
                     onClick = onRecordClick,
