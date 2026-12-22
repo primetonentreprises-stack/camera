@@ -703,7 +703,7 @@ private fun VideoCameraScreen(
                     else "$phoneInfo\n$liveLoad",
                     color = Color.White,
                     fontSize = 14.sp,
-                    lineHeight = 22.sp,
+                    lineHeight = 19.sp,
                     modifier = Modifier.align(Alignment.Center)
                         .background(Color(0xE6000000), RoundedCornerShape(14.dp))
                         .clickable { showInfo = false }
