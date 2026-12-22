@@ -21,7 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.CameraEffect
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
@@ -29,8 +29,9 @@ import androidx.camera.core.ExtendableBuilder
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.media3.effect.Media3Effect
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -64,7 +65,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
@@ -113,8 +113,7 @@ class MainActivity : ComponentActivity() {
     private var stabilized by mutableStateOf(false)
     private var phoneInfo by mutableStateOf("")
 
-    private var lookEffect: Media3Effect? = null
-    private var smartTone: SmartToneEffect? = null
+    private var engine: VideoEngine? = null
 
     // The screen is locked to portrait, so tell the recorder which way the phone
     // is held. Otherwise videos filmed sideways play back rotated.
@@ -189,7 +188,7 @@ class MainActivity : ComponentActivity() {
                     lookOn = lookOn,
                     lookAvailable = lookAvailable,
                     phoneInfo = phoneInfo,
-                    frameRate = { smartTone?.framesPerSecond ?: 0 },
+                    loadReport = { describeLoad() },
                     onLookClick = { toggleLook() },
                     onRecordClick = { toggleRecording() },
                     onPermissionClick = { requestPermissionsIfNeeded() }
@@ -265,13 +264,18 @@ class MainActivity : ComponentActivity() {
         stabilize: Boolean
     ): Camera {
         provider.unbindAll()
-        releaseLook()
+        releaseEngine()
 
         val previewStabilization = stabilize &&
             Preview.getPreviewCapabilities(info).isStabilizationSupported
         val edgeMode = edgeMode(info)
         val frameRate = steadyFrameRate(info)
-        val previewBuilder = Preview.Builder()
+        // Tall 9:16, the same shape as the recording.
+        val previewBuilder = Preview.Builder().setResolutionSelector(
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .build()
+        )
         requestCaptureQuality(previewBuilder, edgeMode)
         if (frameRate != null) previewBuilder.setTargetFrameRate(frameRate)
         if (previewStabilization) previewBuilder.setPreviewStabilizationEnabled(true)
@@ -279,6 +283,7 @@ class MainActivity : ComponentActivity() {
         previewView?.let { preview.setSurfaceProvider(it.surfaceProvider) }
 
         val recorder = Recorder.Builder()
+            .setAspectRatio(AspectRatio.RATIO_16_9)
             .setQualitySelector(
                 QualitySelector.fromOrderedList(
                     listOf(Quality.FHD, Quality.HD, Quality.SD),
@@ -303,7 +308,7 @@ class MainActivity : ComponentActivity() {
             .addUseCase(preview)
             .addUseCase(capture)
             .addUseCase(analysis)
-        if (withLook) group.addEffect(createLook())
+        if (withLook) group.addEffect(createEngine())
 
         val bound = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
         previewUseCase = preview
@@ -313,40 +318,37 @@ class MainActivity : ComponentActivity() {
         return bound
     }
 
-    private fun createLook(): Media3Effect {
-        val tone = SmartToneEffect().apply { enabled = lookOn }
-        lateinit var effect: Media3Effect
-        effect = Media3Effect(
-            this,
-            CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
-            ContextCompat.getMainExecutor(this)
-        ) {
-            // The graphics chip refused the look: carry on with the plain camera.
-            if (lookEffect === effect && !isDestroyed) {
-                lookAvailable = false
-                startCamera()
+    private fun createEngine(): VideoEngineEffect {
+        lateinit var created: VideoEngine
+        created = VideoEngine(applicationContext) {
+            runOnUiThread {
+                // The graphics chip refused: carry on with the plain camera.
+                if (engine === created && !isDestroyed) {
+                    lookAvailable = false
+                    startCamera()
+                }
             }
         }
-        effect.setEffects(listOf(tone))
-        lookEffect = effect
-        smartTone = tone
-        return effect
+        created.enabled = lookOn
+        engine = created
+        return VideoEngineEffect(created)
     }
 
-    private fun releaseLook() {
-        val effect = lookEffect
-        lookEffect = null
-        smartTone = null
-        try {
-            effect?.close()
-        } catch (_: Exception) {
-            // Already closed.
-        }
+    private fun releaseEngine() {
+        engine?.release()
+        engine = null
     }
 
     private fun toggleLook() {
         lookOn = !lookOn
-        smartTone?.enabled = lookOn
+        engine?.enabled = lookOn
+    }
+
+    private fun describeLoad(): String {
+        val load = engine?.load ?: return "Processing: not available"
+        if (!lookOn) return "Processing: off"
+        return "Processing: ${load.level.label}\n" +
+            "Now: ${load.framesPerSecond} fps, ${load.busyMillis} ms per frame, ${load.droppedPercent}% dropped"
     }
 
     /** Tries every feature first, then drops what this phone cannot combine. */
@@ -377,10 +379,9 @@ class MainActivity : ComponentActivity() {
             "4K video: ${yesNo(Quality.UHD in sdr)}",
             "Full HD video: ${yesNo(Quality.FHD in sdr)}",
             "10-bit HDR video: ${yesNo(DynamicRange.HLG_10_BIT in video.supportedDynamicRanges)}",
-            "Stabilisation in use: ${yesNo(stabilized)}",
+            "Phone's own stabilisation: ${yesNo(stabilized)}",
             "Phone sharpening: ${if (edgeMode(info) == CaptureRequest.EDGE_MODE_OFF) "off" else "cannot turn off"}",
-            "Frame rate range: ${steadyFrameRate(info)?.let { "${it.lower}-${it.upper}" } ?: "automatic"}",
-            "Smart tone: ${if (lookAvailable) "available" else "not available"}"
+            "Frame rate range: ${steadyFrameRate(info)?.let { "${it.lower}-${it.upper}" } ?: "automatic"}"
         ).joinToString("\n")
     }
 
@@ -536,7 +537,7 @@ class MainActivity : ComponentActivity() {
         activeRecording?.stop()
         exposureAnalysis?.clearAnalyzer()
         exposureControllerRef.set(null)
-        releaseLook()
+        releaseEngine()
         cameraExecutor.shutdown()
         super.onDestroy()
     }
@@ -555,17 +556,17 @@ private fun VideoCameraScreen(
     lookOn: Boolean,
     lookAvailable: Boolean,
     phoneInfo: String,
-    frameRate: () -> Int,
+    loadReport: () -> String,
     onLookClick: () -> Unit,
     onRecordClick: () -> Unit,
     onPermissionClick: () -> Unit
 ) {
     val context = LocalContext.current
     var showInfo by remember { mutableStateOf(false) }
-    var liveFrameRate by remember { mutableIntStateOf(0) }
+    var liveLoad by remember { mutableStateOf("") }
     LaunchedEffect(showInfo) {
         while (showInfo) {
-            liveFrameRate = frameRate()
+            liveLoad = loadReport()
             delay(1000)
         }
     }
@@ -675,8 +676,7 @@ private fun VideoCameraScreen(
             if (showInfo) {
                 Text(
                     if (phoneInfo.isEmpty()) "Camera is still starting"
-                    else if (liveFrameRate > 0) "$phoneInfo\nFrames per second now: $liveFrameRate"
-                    else phoneInfo,
+                    else "$phoneInfo\n$liveLoad",
                     color = Color.White,
                     fontSize = 14.sp,
                     lineHeight = 22.sp,
@@ -708,9 +708,9 @@ private fun VideoCameraScreen(
                 )
                 Text(
                     when {
-                        !lookAvailable -> "SMART TONE NOT AVAILABLE"
-                        lookOn -> "SMART TONE ON"
-                        else -> "SMART TONE OFF"
+                        !lookAvailable -> "SMART VIDEO NOT AVAILABLE"
+                        lookOn -> "SMART VIDEO ON"
+                        else -> "SMART VIDEO OFF"
                     },
                     color = if (lookOn && lookAvailable) Color.Black else Color.White,
                     fontSize = 11.sp,

@@ -1,8 +1,7 @@
 name: Android CI
-# Build validation for exposure-aware release 0.5.0
 on:
   push:
-    branches: [ main ]
+    branches: [ main, smart-tone ]
   workflow_dispatch:
 
 jobs:
@@ -18,11 +17,42 @@ jobs:
           java-version: '17'
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-      - name: Build debug APK
-        run: gradle assembleDebug
+      # Keeps one test signing key between builds, so updates install over each other.
+      - name: Reuse test signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: test-signing-key-v1
+      - name: Build optimised APK
+        run: gradle assembleRelease
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: AIHDRVideo-Debug-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: AIHDRVideo-APK
+          path: app/build/outputs/apk/release/app-release.apk
           retention-days: 14
+
+  # Installs the app on an emulator, records a video and keeps the evidence.
+  record-test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: AIHDRVideo-APK
+      - name: Allow hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Record on an emulator
+        run: bash .github/record-test.sh app-release.apk
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: record-test
+          path: evidence
+          retention-days: 7

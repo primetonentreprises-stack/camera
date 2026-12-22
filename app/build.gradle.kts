@@ -12,12 +12,17 @@ android {
         applicationId = "com.fieldlight.aihdrvideo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.6.2"
+        versionCode = 20
+        versionName = "2.0.0"
     }
 
     buildTypes {
-        release { isMinifyEnabled = false }
+        // Debug builds run much slower, so testers get this one. It is signed with the
+        // debug key and is not suitable for the Play Store as it stands.
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     compileOptions {
@@ -40,6 +45,5 @@ dependencies {
     implementation("androidx.camera:camera-video:1.4.1")
     implementation("androidx.camera:camera-view:1.4.1")
     implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.camera.media3:media3-effect:1.0.0-alpha04")
     implementation("androidx.media3:media3-effect:1.5.0")
 }

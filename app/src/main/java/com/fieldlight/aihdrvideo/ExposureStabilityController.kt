@@ -5,41 +5,51 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
- * Decides which way exposure should be nudged: -1 darker, 0 neutral, 1 brighter.
+ * Chooses an exposure level from -2 (darker) to 1 (brighter), in steps of about
+ * a third of a stop. Bright skies are protected first; the video engine then
+ * lifts the darker areas, because detail lost to white can never be recovered.
  *
- * Every rule for brightening the picture asks what the frame would look like
- * after the change. Without that, darkening removes the clipping that caused it,
- * the change is undone, the clipping returns, and brightness pulses on video.
+ * Every rule for brightening asks what the frame would look like after the
+ * change. Without that, darkening removes the clipping that caused it, the
+ * change is undone, the clipping returns, and brightness pulses on video.
  */
-internal class ExposureDecision(stepEv: Double) {
-    // Approximate change in displayed brightness caused by one step.
-    private val stepGain = 2.0.pow(stepEv.coerceIn(0.05, 1.0) / 2.2)
+internal class ExposureDecision(cameraStepEv: Double) {
+    /** How many of the camera's own steps make up one level. */
+    val stepsPerLevel: Int = max(1, (TARGET_EV / cameraStepEv.coerceAtLeast(0.01)).roundToInt())
 
-    /** Luma that would reach [NEAR_CLIP] if exposure rose by one step, less a margin. */
-    val wouldClipLuma: Int =
-        (BLACK + (NEAR_CLIP - BLACK) / stepGain - 5.0).toInt()
+    // Approximate change in displayed brightness caused by one level.
+    private val levelGain = 2.0.pow((stepsPerLevel * cameraStepEv).coerceIn(0.05, 1.0) / 2.2)
 
-    private val releaseLiftMean = BLACK + (DARK_SUBJECT - BLACK) * stepGain + 8.0
+    /** Luma that would reach [NEAR_CLIP] if exposure rose by one level, less a margin. */
+    val wouldClipLuma: Int = (BLACK + (NEAR_CLIP - BLACK) / levelGain - 5.0).toInt()
 
-    fun direction(
-        current: Int,
-        centerMean: Double,
-        nearClipFraction: Double,
-        wouldClipFraction: Double
-    ): Int = when {
-        current < 0 -> if (wouldClipFraction < 0.08) 0 else -1
-        current > 0 -> if (nearClipFraction > 0.10 || centerMean > releaseLiftMean) 0 else 1
-        nearClipFraction > 0.10 -> -1
-        centerMean < DARK_SUBJECT && wouldClipFraction < 0.06 -> 1
-        else -> 0
+    fun level(current: Int, centerMean: Double, nearClip: Double, wouldClip: Double): Int {
+        // Mean the centre would have at the neutral level.
+        val neutralMean = BLACK + (centerMean - BLACK) * levelGain.pow(-current)
+        return when {
+            // Too dark for the subject to be worth protecting the sky this much.
+            current < 0 && neutralMean < DARKEST[-current] * 0.8 -> current + 1
+            current > MIN_LEVEL && current <= 0 && nearClip > 0.05 &&
+                neutralMean > DARKEST[1 - current] -> current - 1
+            current < 0 && wouldClip < 0.03 -> current + 1
+            current > 0 && (nearClip > 0.06 || neutralMean > DARK_SUBJECT + 8) -> 0
+            current == 0 && neutralMean < DARK_SUBJECT && wouldClip < 0.04 -> 1
+            else -> current
+        }
     }
 
     companion object {
+        private const val TARGET_EV = 1.0 / 3.0
         private const val BLACK = 16.0
-        private const val DARK_SUBJECT = 100.0
+        private const val DARK_SUBJECT = 90.0
+        private const val MIN_LEVEL = -2
+        // Neutral centre brightness needed before going to level -1 and -2.
+        private val DARKEST = doubleArrayOf(0.0, 62.0, 85.0)
         // Video-range YUV commonly tops out near 235, not 255.
         const val NEAR_CLIP = 230
     }
@@ -62,9 +72,10 @@ internal class ExposureStabilityController(
         camera.cameraInfo.exposureState.exposureCompensationStep.toDouble()
     )
 
-    private var candidateCompensation = 0
+    private var level = 0
+    private var candidateLevel = 0
     private var candidateFrames = 0
-    @Volatile private var currentCompensation = 0
+    @Volatile private var appliedLevel = 0
 
     override fun analyze(image: ImageProxy) {
         try {
@@ -111,24 +122,21 @@ internal class ExposureStabilityController(
             val centerMean = if (centerCount > 0) centerSum.toDouble() / centerCount else 110.0
             val nearClipFraction = fractionAtOrAbove(histogram, ExposureDecision.NEAR_CLIP, count)
             val wouldClipFraction = fractionAtOrAbove(histogram, decision.wouldClipLuma, count)
-            val desiredCompensation = decision.direction(
-                currentCompensation, centerMean, nearClipFraction, wouldClipFraction
-            ).coerceIn(compensationRange.lower, compensationRange.upper)
-
-            if (desiredCompensation != currentCompensation) {
-                if (desiredCompensation == candidateCompensation) candidateFrames++
+            level = appliedLevel
+            val wanted = decision.level(level, centerMean, nearClipFraction, wouldClipFraction)
+            if (wanted == level) {
+                candidateFrames = 0
+            } else {
+                if (wanted == candidateLevel) candidateFrames++
                 else {
-                    candidateCompensation = desiredCompensation
+                    candidateLevel = wanted
                     candidateFrames = 1
                 }
-                if (candidateFrames >= 8) {
+                if (candidateFrames >= 10) {
                     candidateFrames = 0
-                    applyExposureCompensation(desiredCompensation)
+                    apply(wanted)
                 }
-            } else {
-                candidateFrames = 0
             }
-
         } finally {
             image.close()
         }
@@ -140,14 +148,16 @@ internal class ExposureStabilityController(
         return total.toDouble() / count
     }
 
-    private fun applyExposureCompensation(index: Int) {
+    private fun apply(wanted: Int) {
+        val index = (wanted * decision.stepsPerLevel)
+            .coerceIn(compensationRange.lower, compensationRange.upper)
         if (!compensationInFlight.compareAndSet(false, true)) return
         try {
             val request = camera.cameraControl.setExposureCompensationIndex(index)
             request.addListener({
                 try {
                     request.get()
-                    currentCompensation = index
+                    appliedLevel = wanted
                 } catch (_: Exception) {
                     // Rejected or cancelled: the camera kept its previous setting.
                 }

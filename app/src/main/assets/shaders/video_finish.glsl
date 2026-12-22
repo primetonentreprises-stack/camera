@@ -1,37 +1,32 @@
-#version 100
-// Step 4: adjust each area by its own surrounding brightness.
+// Final picture: each area is adjusted by its own surrounding brightness.
 // Black stays black, dark subjects are lifted, bright areas are held back.
-// This is the only step that runs for every pixel of the video, so it is kept
-// to three texture reads and low-precision maths.
 precision mediump float;
-uniform sampler2D uTexSampler;
-uniform sampler2D uMapSampler;
-uniform highp vec2 uPixel;  // size of one video pixel, in texture coordinates
-uniform float uStrength;    // 0 = camera's own picture, 1 = full look
-varying highp vec2 vUv;
+uniform FRAME_SAMPLER uFrame;
+uniform sampler2D uSurroundings;
+uniform highp vec2 uPixelDiagonal; // one diagonal video pixel, in frame coordinates
+uniform float uStrength;  // 0 = camera's own picture, 1 = full look
+uniform float uLift;      // more for backlit scenes
+uniform float uHold;
+uniform float uSoften;    // softens the hard outlines phone sharpening draws
+varying highp vec2 vPicture;
+varying highp vec2 vFrame;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
-const float SHADOW_LIFT = 0.45;
-const float HIGHLIGHT_HOLD = 0.035;
 const float VIBRANCE = 0.14;
-// Distance in pixels between the two reads. Softens the hard outlines that
-// phone sharpening draws around edges; 0 leaves the picture untouched.
-const float SOFTEN = 0.35;
 
 void main() {
-  highp vec2 offset = uPixel * (SOFTEN * uStrength);
-  vec3 source = 0.5 * (texture2D(uTexSampler, vUv + offset).rgb + texture2D(uTexSampler, vUv - offset).rgb);
+  highp vec2 spread = uPixelDiagonal * uSoften;
+  vec3 source = 0.5 * (texture2D(uFrame, vFrame + spread).rgb + texture2D(uFrame, vFrame - spread).rgb);
   float luma = dot(source, LUMA);
 
-  vec2 weights = texture2D(uMapSampler, vUv).rg;
+  vec2 weights = texture2D(uSurroundings, vPicture).rg;
   float base = clamp(weights.x * luma + weights.y, 0.0, 1.0);
 
   // Move the surroundings; fine detail rides along without being boosted.
   float dark = 1.0 - base;
-  float shift = SHADOW_LIFT * base * dark * dark * dark
-      - HIGHLIGHT_HOLD * smoothstep(0.65, 1.0, base);
+  float shift = uLift * base * dark * dark * dark - uHold * smoothstep(0.65, 1.0, base);
   float newLuma = clamp(luma + shift, 0.0, 1.0);
-  float ratio = min(newLuma / max(luma, 0.004), 1.7);
+  float ratio = min(newLuma / max(luma, 0.004), 1.8);
   vec3 color = source * ratio;
   newLuma = luma * ratio;
 
