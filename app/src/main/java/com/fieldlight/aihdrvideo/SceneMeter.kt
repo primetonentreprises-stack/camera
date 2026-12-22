@@ -42,7 +42,7 @@ internal enum class ProcessingLevel(val label: String, val stabilize: Boolean, v
  * not. It never climbs back during a session, so the picture does not pulse
  * between levels.
  */
-internal class LoadGovernor {
+internal class LoadGovernor(private val holdFull: Boolean) {
     @Volatile var level = ProcessingLevel.FULL; private set
     @Volatile var framesPerSecond = 0; private set
     @Volatile var droppedPercent = 0; private set
@@ -70,7 +70,7 @@ internal class LoadGovernor {
         // The first two seconds include start-up work and are not representative.
         if (windows > 2) {
             if (droppedPercent >= 8 || busyMillis >= 30) strikes++ else strikes = 0
-            if (strikes >= 2 && level.ordinal > 0) {
+            if (strikes >= 2 && level.ordinal > 0 && !holdFull) {
                 level = ProcessingLevel.entries[level.ordinal - 1]
                 strikes = 0
                 windows = 1

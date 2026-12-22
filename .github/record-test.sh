@@ -42,6 +42,12 @@ adb shell input keyevent HOME; sleep 4
 adb shell am start -W -n $PKG/.MainActivity; sleep 8; shot 6-returned
 tap INFO; sleep 3; shot 7-info-again; report
 
+# Again with every step forced on, however slow the emulator is.
+adb shell am force-stop $PKG; sleep 2
+adb shell am start -W -n $PKG/.MainActivity --ez holdFullProcessing true; sleep 15
+tap INFO; sleep 3; report; tap INFO; sleep 1; shot 8-full
+tap "TAP TO RECORD" 170; sleep 15; tap STOP 170; sleep 8
+
 adb logcat -d > evidence/logcat.txt
 FILE=$(adb shell ls -t /sdcard/Movies/AIHDRVideo/ | head -1 | tr -d '\r')
 [ -n "$FILE" ] && adb pull "/sdcard/Movies/AIHDRVideo/$FILE" evidence/recording.mp4
@@ -55,6 +61,6 @@ which ffmpeg >/dev/null || sudo apt-get install -y -q ffmpeg >/dev/null 2>&1
 ffprobe -v error -count_frames -show_entries stream=codec_type,codec_name,width,height,nb_read_frames,duration:stream_side_data=rotation -of compact evidence/recording.mp4 | sed 's/^/VIDEO /'
 # A small contact sheet in the log, so results can be checked without downloading files.
 ffmpeg -v error -y -ss 5 -i evidence/recording.mp4 -frames:v 1 -vf scale=-2:480 evidence/still.png
-args=(); n=0; for f in evidence/1-ready.png evidence/2-info.png evidence/3-recording.png evidence/4-saved.png evidence/6-returned.png evidence/still.png; do [ -s "$f" ] && args+=(-i "$f") && n=$((n+1)); done
+args=(); n=0; for f in evidence/1-ready.png evidence/2-info.png evidence/3-recording.png evidence/6-returned.png evidence/8-full.png evidence/still.png; do [ -s "$f" ] && args+=(-i "$f") && n=$((n+1)); done
 chain=""; for i in $(seq 0 $((n-1))); do chain+="[$i]scale=-2:480,setsar=1[s$i];"; done; for i in $(seq 0 $((n-1))); do chain+="[s$i]"; done
 ffmpeg -v error -y "${args[@]}" -filter_complex "${chain}hstack=$n" -q:v 6 evidence/sheet.jpg && base64 -w 1000 evidence/sheet.jpg | sed 's/^/SHEET /'

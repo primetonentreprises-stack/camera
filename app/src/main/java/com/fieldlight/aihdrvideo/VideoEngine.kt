@@ -29,6 +29,7 @@ internal class VideoEngineEffect(val engine: VideoEngine) : CameraEffect(
  */
 internal class VideoEngine(
     private val context: Context,
+    holdFull: Boolean,
     private val onFailure: (Throwable) -> Unit
 ) : SurfaceProcessor {
 
@@ -42,7 +43,7 @@ internal class VideoEngine(
 
     /** Off shows the camera's own picture. Can be changed at any time. */
     @Volatile var enabled = true
-    val load = LoadGovernor()
+    val load = LoadGovernor(holdFull)
 
     private class Output(val source: SurfaceOutput, val window: EGLSurface) {
         var pipeline: FramePipeline? = null
@@ -142,7 +143,9 @@ internal class VideoEngine(
         guarded {
             val start = System.nanoTime()
             core.useIdle()
-            source.stream.updateTexImage()
+            // Each call moves on by one frame, so catch up to the newest; otherwise a
+            // backlog would stay queued as permanent delay.
+            repeat(arrived.coerceIn(1, 8)) { source.stream.updateTexImage() }
             source.stream.getTransformMatrix(streamMatrix)
             val timestamp = source.stream.timestamp
             val level = load.level

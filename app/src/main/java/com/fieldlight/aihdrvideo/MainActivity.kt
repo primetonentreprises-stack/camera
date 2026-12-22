@@ -320,7 +320,9 @@ class MainActivity : ComponentActivity() {
 
     private fun createEngine(): VideoEngineEffect {
         lateinit var created: VideoEngine
-        created = VideoEngine(applicationContext) {
+        // Used by the automated test, whose emulator is too slow to stay at full.
+        val holdFull = intent.getBooleanExtra("holdFullProcessing", false)
+        created = VideoEngine(applicationContext, holdFull) {
             runOnUiThread {
                 // The graphics chip refused: carry on with the plain camera.
                 if (engine === created && !isDestroyed) {
@@ -691,7 +693,7 @@ private fun VideoCameraScreen(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Transparent, Color(0xD9000000), Color(0xF2050607))
+                            listOf(Color.Transparent, Color(0x66000000), Color(0x99000000))
                         )
                     )
                     .navigationBarsPadding()
