@@ -23,6 +23,9 @@ void main() {
   vec3 fitted = clamp(before, low, high);
   vec3 off = abs(before - fitted);
   float trust = 1.0 - clamp(max(off.r, max(off.g, off.b)) * 12.0, 0.0, 1.0);
+  // Beyond what noise can explain, the difference is real detail that moved.
+  vec3 change = abs(before - now);
+  trust *= 1.0 - smoothstep(0.03, 0.10, max(change.r, max(change.g, change.b)));
   highp vec2 edge = abs(vHistory - 0.5);
   float inside = step(max(edge.x, edge.y), 0.5);
   gl_FragColor = vec4(mix(now, fitted, uKeep * trust * inside), 1.0);

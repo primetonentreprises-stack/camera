@@ -72,7 +72,6 @@ internal class ExposureStabilityController(
         camera.cameraInfo.exposureState.exposureCompensationStep.toDouble()
     )
 
-    private var level = 0
     private var candidateLevel = 0
     private var candidateFrames = 0
     @Volatile private var appliedLevel = 0
@@ -122,7 +121,7 @@ internal class ExposureStabilityController(
             val centerMean = if (centerCount > 0) centerSum.toDouble() / centerCount else 110.0
             val nearClipFraction = fractionAtOrAbove(histogram, ExposureDecision.NEAR_CLIP, count)
             val wouldClipFraction = fractionAtOrAbove(histogram, decision.wouldClipLuma, count)
-            level = appliedLevel
+            val level = appliedLevel
             val wanted = decision.level(level, centerMean, nearClipFraction, wouldClipFraction)
             if (wanted == level) {
                 candidateFrames = 0

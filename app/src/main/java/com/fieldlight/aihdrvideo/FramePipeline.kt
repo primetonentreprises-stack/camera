@@ -183,7 +183,7 @@ internal class FramePipeline(context: Context, private val width: Int, private v
 
     private companion object {
         const val MAP_LONG_SIDE = 160f
-        const val HISTORY_SHARE = 0.65f
+        const val HISTORY_SHARE = 0.75f
         val IDENTITY_3 = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
         val IDENTITY_4 = floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f)
         fun even(value: Float): Int = max(8, 2 * (value / 2f).roundToInt())
