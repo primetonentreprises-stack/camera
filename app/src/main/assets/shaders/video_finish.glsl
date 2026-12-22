@@ -5,9 +5,10 @@ uniform FRAME_SAMPLER uFrame;
 uniform sampler2D uSurroundings;
 uniform highp vec2 uPixelDiagonal; // one diagonal video pixel, in frame coordinates
 uniform float uStrength;  // 0 = camera's own picture, 1 = full look
+uniform float uGain;      // overall brightening for dim scenes; 1 = none
 uniform float uLift;      // more for backlit scenes
 uniform float uHold;
-uniform float uSoften;    // softens the hard outlines phone sharpening draws
+uniform float uSoften;    // above 0 softens hard outlines, below 0 restores detail
 varying highp vec2 vPicture;
 varying highp vec2 vFrame;
 
@@ -15,12 +16,23 @@ const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 const float VIBRANCE = 0.14;
 
 void main() {
-  highp vec2 spread = uPixelDiagonal * uSoften;
-  vec3 source = 0.5 * (texture2D(uFrame, vFrame + spread).rgb + texture2D(uFrame, vFrame - spread).rgb);
-  float luma = dot(source, LUMA);
+  vec3 source = texture2D(uFrame, vFrame).rgb;
+  highp vec2 spread = uPixelDiagonal * 0.7;
+  vec3 around = 0.5 * (texture2D(uFrame, vFrame + spread).rgb + texture2D(uFrame, vFrame - spread).rgb);
+  vec3 change = (around - source) * uSoften;
+  // Restoring detail is capped, so it cannot draw outlines of its own.
+  source = clamp(source + (uSoften < 0.0 ? clamp(change, -0.05, 0.05) : change), 0.0, 1.0);
 
   vec2 weights = texture2D(uSurroundings, vPicture).rg;
-  float base = clamp(weights.x * luma + weights.y, 0.0, 1.0);
+  float base = clamp(weights.x * dot(source, LUMA) + weights.y, 0.0, 1.0);
+
+  // Dim scenes: midtones rise most, the darkest areas little, so night still has
+  // depth. Each colour follows the curve by itself, which brings objects under
+  // coloured lamps back toward their real colour.
+  float gain = 1.0 + (uGain - 1.0) * smoothstep(0.0, 0.34, base);
+  source = source * gain / (1.0 + (gain - 1.0) * source);
+  base = base * gain / (1.0 + (gain - 1.0) * base);
+  float luma = dot(source, LUMA);
 
   // Move the surroundings; fine detail rides along without being boosted.
   float dark = 1.0 - base;
@@ -44,6 +56,6 @@ void main() {
 
   // Very light dither prevents bands in skies.
   highp float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
-  vec3 result = mix(source, clamp(color, 0.0, 1.0), uStrength);
-  gl_FragColor = vec4(result + noise * uStrength / 255.0, 1.0);
+  if (uStrength < 0.5) gl_FragColor = vec4(texture2D(uFrame, vFrame).rgb, 1.0);
+  else gl_FragColor = vec4(clamp(color, 0.0, 1.0) + noise / 255.0, 1.0);
 }

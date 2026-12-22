@@ -4,7 +4,10 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.util.Range
 import android.util.Size
 import android.net.Uri
@@ -114,6 +117,16 @@ class MainActivity : ComponentActivity() {
     private var phoneInfo by mutableStateOf("")
 
     private var engine: VideoEngine? = null
+    private val light = LightReading()
+    private val lightCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
+        ) = light.update(
+            result.get(CaptureResult.SENSOR_SENSITIVITY),
+            result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST),
+            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+        )
+    }
 
     // The screen is locked to portrait, so tell the recorder which way the phone
     // is held. Otherwise videos filmed sideways play back rotated.
@@ -277,6 +290,7 @@ class MainActivity : ComponentActivity() {
                 .build()
         )
         requestCaptureQuality(previewBuilder, edgeMode)
+        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(lightCallback)
         if (frameRate != null) previewBuilder.setTargetFrameRate(frameRate)
         if (previewStabilization) previewBuilder.setPreviewStabilizationEnabled(true)
         val preview = previewBuilder.build()
@@ -308,7 +322,7 @@ class MainActivity : ComponentActivity() {
             .addUseCase(preview)
             .addUseCase(capture)
             .addUseCase(analysis)
-        if (withLook) group.addEffect(createEngine())
+        if (withLook) group.addEffect(createEngine(edgeMode != CaptureRequest.EDGE_MODE_OFF))
 
         val bound = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
         previewUseCase = preview
@@ -318,11 +332,11 @@ class MainActivity : ComponentActivity() {
         return bound
     }
 
-    private fun createEngine(): VideoEngineEffect {
+    private fun createEngine(phoneSharpens: Boolean): VideoEngineEffect {
         lateinit var created: VideoEngine
         // Used by the automated test, whose emulator is too slow to stay at full.
         val holdFull = intent.getBooleanExtra("holdFullProcessing", false)
-        created = VideoEngine(applicationContext, holdFull) {
+        created = VideoEngine(applicationContext, holdFull, light, phoneSharpens) {
             runOnUiThread {
                 // The graphics chip refused: carry on with the plain camera.
                 if (engine === created && !isDestroyed) {
@@ -349,8 +363,13 @@ class MainActivity : ComponentActivity() {
     private fun describeLoad(): String {
         val load = engine?.load ?: return "Processing: not available"
         if (!lookOn) return "Processing: off"
-        return "Processing: ${load.level.label}\n" +
-            "Now: ${load.framesPerSecond} fps, ${load.busyMillis} ms per frame, ${load.droppedPercent}% dropped"
+        return listOfNotNull(
+            "Light: ISO ${light.iso}, ${"%.1f".format(light.millis)} ms".takeIf { light.iso > 0 },
+            engine?.pictureReport?.ifEmpty { null },
+            "Processing: ${load.level.label}",
+            "Now: ${load.framesPerSecond} fps, ${load.busyMillis} ms per frame, ${load.droppedPercent}% dropped",
+            "Too heavy: ${load.lastDrop}".takeIf { load.lastDrop.isNotEmpty() }
+        ).joinToString("\n")
     }
 
     /** Tries every feature first, then drops what this phone cannot combine. */
@@ -466,6 +485,7 @@ class MainActivity : ComponentActivity() {
             if (hasAudio) pending = pending.withAudioEnabled()
 
             keepScreenOn(true)
+            engine?.load?.recording = true
             activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
@@ -477,6 +497,7 @@ class MainActivity : ComponentActivity() {
                         activeRecording = null
                         finishing = false
                         keepScreenOn(false)
+                        engine?.load?.recording = false
                         when {
                             !event.hasError() -> {
                                 showReady()
@@ -499,6 +520,7 @@ class MainActivity : ComponentActivity() {
             recordingState = false
             finishing = false
             keepScreenOn(false)
+            engine?.load?.recording = false
             showProblem("Could not start recording: ${e.localizedMessage ?: "unknown error"}")
         }
     }

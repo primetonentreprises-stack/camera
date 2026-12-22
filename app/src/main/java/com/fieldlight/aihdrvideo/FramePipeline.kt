@@ -14,7 +14,13 @@ import kotlin.math.sin
  * measure brightness, track movement, average out noise, then draw the
  * stabilised and tone-adjusted picture.
  */
-internal class FramePipeline(context: Context, private val width: Int, private val height: Int) {
+internal class FramePipeline(
+    context: Context,
+    private val width: Int,
+    private val height: Int,
+    light: LightReading,
+    private val phoneSharpens: Boolean
+) {
     private val mapScale = MAP_LONG_SIDE / max(width, height)
     private val mapWidth = even(width * mapScale)
     private val mapHeight = even(height * mapScale)
@@ -37,7 +43,7 @@ internal class FramePipeline(context: Context, private val width: Int, private v
     private val luma = FloatArray(mapWidth * mapHeight)
     private val estimator = MotionEstimator(mapWidth, mapHeight)
     private val stabilizer = Stabilizer(mapWidth.toFloat(), mapHeight.toFloat())
-    private val meter = SceneMeter()
+    private val meter = SceneMeter(light)
     private var fresh = true
     private var lastTimestamp = 0L
 
@@ -62,7 +68,7 @@ internal class FramePipeline(context: Context, private val width: Int, private v
         measure.value("uCellY", matrix[4] / mapHeight, matrix[5] / mapHeight)
         measure.draw(map.buffer, mapWidth, mapHeight)
         readBrightness()
-        meter.update(luma)
+        meter.update(luma, clean)
 
         var motion = Motion.NONE
         if (stabilize || clean) {
@@ -95,7 +101,6 @@ internal class FramePipeline(context: Context, private val width: Int, private v
             finish.begin(warp, IDENTITY_3, IDENTITY_4)
             finish.frame(canvases[latest].texture)
             finish.value("uPixelDiagonal", 1f / width, 1f / height)
-            finish.value("uSoften", 0.25f)
         } else {
             finish = finishFromCamera
             finish.begin(warp, IDENTITY_3, matrix)
@@ -104,10 +109,14 @@ internal class FramePipeline(context: Context, private val width: Int, private v
                 "uPixelDiagonal",
                 matrix[0] / width + matrix[4] / height, matrix[1] / width + matrix[5] / height
             )
-            finish.value("uSoften", if (enabled) 0.35f else 0f)
         }
         finish.picture("uSurroundings", smoothWeights.texture)
         finish.value("uStrength", if (enabled) 1f else 0f)
+        // Outlines only need softening where the phone draws them, and in good light.
+        // Otherwise give back the crispness lost to zooming and noise removal.
+        val soften = if (phoneSharpens) 0.6f * (1f - meter.dim) else if (canvases != null) -0.8f - 0.4f * meter.dim else -0.3f
+        finish.value("uSoften", soften)
+        finish.value("uGain", meter.gain)
         finish.value("uLift", meter.lift)
         finish.value("uHold", meter.hold)
         finish.draw(0, width, height)
@@ -149,7 +158,8 @@ internal class FramePipeline(context: Context, private val width: Int, private v
         denoise.picture("uHistory", canvases[latest].texture)
         denoise.value("uPixelX", matrix[0] / width, matrix[1] / width)
         denoise.value("uPixelY", matrix[4] / height, matrix[5] / height)
-        denoise.value("uKeep", if (historyUsable && !fresh && motion.reliable) HISTORY_SHARE else 0f)
+        denoise.value("uKeep", if (historyUsable && !fresh && motion.reliable) HISTORY_SHARE + 0.1f * meter.dim else 0f)
+        denoise.value("uDim", meter.dim)
         denoise.draw(canvases[next].buffer, width, height)
         latest = next
         historyUsable = true
@@ -173,6 +183,9 @@ internal class FramePipeline(context: Context, private val width: Int, private v
         out[7] = 0.5f + y / h - 0.5f * (out[1] + out[4])
         out[8] = 1f
     }
+
+    /** What the picture settings are doing, for the info panel. */
+    fun describe(): String = "Brightening: %.1fx".format(meter.gain)
 
     fun release() {
         dropHistory()

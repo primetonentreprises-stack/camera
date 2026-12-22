@@ -60,15 +60,17 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
 
         warp.fill(0.0)
         var spread = 60.0
-        repeat(7) {
+        for (round in 0 until 7) {
             if (!refine(currentHalf, previousHalf, halfWidth, halfHeight, 1, spread)) return Motion.NONE
             spread = max(12.0, residual * 3.5)
+            if (round > 1 && settled()) break
         }
         warp[0] *= 2.0
         warp[1] *= 2.0
-        repeat(4) {
+        for (round in 0 until 4) {
             if (!refine(current, previous, width, height, 2, spread)) return Motion.NONE
             spread = max(10.0, residual * 3.0)
+            if (round > 0 && settled()) break
         }
         val plausible = abs(warp[0]) < width * 0.2 && abs(warp[1]) < height * 0.2 &&
             abs(warp[2]) < 0.12 && abs(warp[3]) < 0.12 && agreeingShare > 0.5
@@ -79,42 +81,62 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
     private fun refine(
         now: FloatArray, before: FloatArray, w: Int, h: Int, stride: Int, spread: Double
     ): Boolean {
-        normal.fill(0.0)
-        val centerX = (w - 1) / 2.0
-        val centerY = (h - 1) / 2.0
-        val a = 1.0 + warp[3]
-        val b = warp[2]
-        var absolute = 0.0
+        val centerX = (w - 1) / 2f
+        val centerY = (h - 1) / 2f
+        val a = (1.0 + warp[3]).toFloat()
+        val b = warp[2].toFloat()
+        val tx = warp[0].toFloat() + centerX
+        val ty = warp[1].toFloat() + centerY
+        val inverse = (1.0 / spread).toFloat()
+        // Running totals in local variables: this loop is the heaviest work on the processor.
+        var n00 = 0f; var n01 = 0f; var n02 = 0f; var n03 = 0f; var n04 = 0f; var n05 = 0f
+        var n11 = 0f; var n12 = 0f; var n13 = 0f; var n14 = 0f; var n15 = 0f
+        var n22 = 0f; var n23 = 0f; var n24 = 0f; var n25 = 0f
+        var n33 = 0f; var n34 = 0f; var n35 = 0f; var n44 = 0f; var n45 = 0f
+        var absolute = 0f
         var agreeing = 0
         var count = 0
         var y = 1
         while (y < h - 1) {
-            val py = y - centerY
+            val py = (y - centerY) * UNIT
             var x = 1
             while (x < w - 1) {
-                val px = x - centerX
-                val sx = a * px - b * py + warp[0] + centerX
-                val sy = b * px + a * py + warp[1] + centerY
+                val px = (x - centerX) * UNIT
+                val sx = (a * px - b * py) * PER_UNIT + tx
+                val sy = (b * px + a * py) * PER_UNIT + ty
                 val ix = sx.toInt()
                 val iy = sy.toInt()
-                if (sx >= 0.0 && sy >= 0.0 && ix < w - 1 && iy < h - 1) {
+                if (sx >= 0f && sy >= 0f && ix < w - 1 && iy < h - 1) {
                     val i = y * w + x
-                    val gx = 0.5 * (now[i + 1] - now[i - 1])
-                    val gy = 0.5 * (now[i + w] - now[i - w])
+                    val here = now[i]
+                    val gx = 0.5f * (now[i + 1] - now[i - 1])
+                    val gy = 0.5f * (now[i + w] - now[i - w])
                     val fx = sx - ix
-                    val fy = sy - iy
                     val j = iy * w + ix
-                    val top = before[j] + fx * (before[j + 1] - before[j])
-                    val bottom = before[j + w] + fx * (before[j + w + 1] - before[j + w])
-                    val error = now[i] - (top + fy * (bottom - top))
-                    val ratio = error / spread
-                    val inlier = 1.0 - ratio * ratio
-                    val weight = if (inlier > 0.0) inlier * inlier else 0.0
-                    val j2 = -py * gx + px * gy
-                    val j3 = px * gx + py * gy
-                    accumulate(gx, gy, j2, j3, error, weight)
-                    absolute += min(abs(error), 60.0)
-                    if (abs(error) < 14.0) agreeing++
+                    val topLeft = before[j]
+                    val bottomLeft = before[j + w]
+                    val top = topLeft + fx * (before[j + 1] - topLeft)
+                    val bottom = bottomLeft + fx * (before[j + w + 1] - bottomLeft)
+                    val error = here - (top + (sy - iy) * (bottom - top))
+                    val size = if (error < 0f) -error else error
+                    val ratio = error * inverse
+                    val inlier = 1f - ratio * ratio
+                    if (inlier > 0f) {
+                        val weight = inlier * inlier
+                        val turn = px * gy - py * gx
+                        val grow = px * gx + py * gy
+                        val wx = weight * gx
+                        val wy = weight * gy
+                        val wt = weight * turn
+                        val wg = weight * grow
+                        n00 += wx * gx; n01 += wx * gy; n02 += wx * turn; n03 += wx * grow; n04 += wx; n05 += wx * error
+                        n11 += wy * gy; n12 += wy * turn; n13 += wy * grow; n14 += wy; n15 += wy * error
+                        n22 += wt * turn; n23 += wt * grow; n24 += wt; n25 += wt * error
+                        n33 += wg * grow; n34 += wg; n35 += wg * error
+                        n44 += weight; n45 += weight * error
+                    }
+                    absolute += if (size < 60f) size else 60f
+                    if (size < 14f) agreeing++
                     count++
                 }
                 x += stride
@@ -122,26 +144,30 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
             y += stride
         }
         if (count < w * h / (4 * stride * stride)) return false
-        residual = absolute / count
+        residual = (absolute / count).toDouble()
         agreeingShare = agreeing.toDouble() / count
+        val n = normal
+        n[0] = n00.toDouble(); n[1] = n01.toDouble(); n[2] = n02.toDouble()
+        n[3] = n03.toDouble(); n[4] = n04.toDouble(); n[5] = n05.toDouble()
+        n[7] = n11.toDouble(); n[8] = n12.toDouble(); n[9] = n13.toDouble()
+        n[10] = n14.toDouble(); n[11] = n15.toDouble()
+        n[14] = n22.toDouble(); n[15] = n23.toDouble(); n[16] = n24.toDouble(); n[17] = n25.toDouble()
+        n[21] = n33.toDouble(); n[22] = n34.toDouble(); n[23] = n35.toDouble()
+        n[28] = n44.toDouble(); n[29] = n45.toDouble()
         // Too little texture (a blank wall, darkness) to say anything.
-        if (normal[0] < count * 0.15 || normal[7] < count * 0.15) return false
+        if (n[0] < count * 0.15 || n[7] < count * 0.15) return false
         if (!solve()) return false
-        for (k in 0 until 4) warp[k] += step[k]
+        warp[0] += step[0]
+        warp[1] += step[1]
+        // Turning and growing were solved per UNIT to keep the numbers balanced.
+        warp[2] += step[2] * UNIT
+        warp[3] += step[3] * UNIT
         return true
     }
 
-    private fun accumulate(j0: Double, j1: Double, j2: Double, j3: Double, error: Double, w: Double) {
-        if (w == 0.0) return
-        val n = normal
-        n[0] += w * j0 * j0; n[1] += w * j0 * j1; n[2] += w * j0 * j2; n[3] += w * j0 * j3
-        n[4] += w * j0; n[5] += w * j0 * error
-        n[7] += w * j1 * j1; n[8] += w * j1 * j2; n[9] += w * j1 * j3
-        n[10] += w * j1; n[11] += w * j1 * error
-        n[14] += w * j2 * j2; n[15] += w * j2 * j3; n[16] += w * j2; n[17] += w * j2 * error
-        n[21] += w * j3 * j3; n[22] += w * j3; n[23] += w * j3 * error
-        n[28] += w; n[29] += w * error
-    }
+    /** True once another round would move the answer by almost nothing. */
+    private fun settled(): Boolean =
+        abs(step[0]) < 0.01 && abs(step[1]) < 0.01 && abs(step[2]) < 0.01
 
     /** Fifth unknown is an overall brightness change, so exposure changes are not read as motion. */
     private fun solve(): Boolean {
@@ -166,6 +192,8 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
 
     private companion object {
         const val UNKNOWNS = 5
+        const val UNIT = 1f / 32f
+        const val PER_UNIT = 32f
     }
 }
 

@@ -16,6 +16,8 @@ import androidx.camera.core.SurfaceRequest
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import kotlin.math.sin
 
 /** Plugs [VideoEngine] into CameraX for both the screen and the recording. */
 internal class VideoEngineEffect(val engine: VideoEngine) : CameraEffect(
@@ -30,11 +32,13 @@ internal class VideoEngineEffect(val engine: VideoEngine) : CameraEffect(
 internal class VideoEngine(
     private val context: Context,
     holdFull: Boolean,
+    private val light: LightReading,
+    private val phoneSharpens: Boolean,
     private val onFailure: (Throwable) -> Unit
 ) : SurfaceProcessor {
 
-    private val thread = HandlerThread("VideoEngine", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
-    private val handler = Handler(thread.looper)
+    private val drawingThread = HandlerThread("VideoEngine", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    private val handler = Handler(drawingThread.looper)
     val executor = Executor { handler.post(it) }
 
     // Arrivals are counted on their own thread, so frames missed while drawing are noticed.
@@ -44,6 +48,20 @@ internal class VideoEngine(
     /** Off shows the camera's own picture. Can be changed at any time. */
     @Volatile var enabled = true
     val load = LoadGovernor(holdFull)
+    @Volatile var pictureReport = ""; private set
+
+    init {
+        // Android compiles code only once it has seen it run. Practising the movement
+        // maths in the background keeps the first real frames from being slow.
+        thread(name = "MotionWarmUp", priority = Thread.MIN_PRIORITY) {
+            val practice = MotionEstimator(90, 160)
+            val picture = FloatArray(90 * 160)
+            repeat(60) { round ->
+                for (i in picture.indices) picture[i] = 128f + 90f * sin(i * 0.31f + (i / 90) * 0.2f + round * 0.1f)
+                practice.estimate(picture)
+            }
+        }
+    }
 
     private class Output(val source: SurfaceOutput, val window: EGLSurface) {
         var pipeline: FramePipeline? = null
@@ -154,10 +172,11 @@ internal class VideoEngine(
                 val size = output.source.size
                 core.use(output.window)
                 val pipeline = output.pipeline
-                    ?: FramePipeline(context, size.width, size.height).also { output.pipeline = it }
+                    ?: FramePipeline(context, size.width, size.height, light, phoneSharpens).also { output.pipeline = it }
                 output.source.updateTransformMatrix(output.matrix, streamMatrix)
                 pipeline.prepare(source.texture, output.matrix, timestamp, level, on)
                 pipeline.draw(source.texture, output.matrix, on)
+                pictureReport = pipeline.describe()
                 if (!core.show(output.window, timestamp)) {
                     Log.w(TAG, "Output went away")
                     closeOutput(output)
@@ -205,7 +224,7 @@ internal class VideoEngine(
     private fun stopThreads() {
         arrivalThread.quitSafely()
         handler.removeCallbacksAndMessages(null)
-        thread.quitSafely()
+        drawingThread.quitSafely()
     }
 
     private companion object {

@@ -10,7 +10,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Chooses an exposure level from -2 (darker) to 1 (brighter), in steps of about
+ * Chooses an exposure level from -2 (darker) to 3 (brighter), in steps of about
  * a third of a stop. Bright skies are protected first; the video engine then
  * lifts the darker areas, because detail lost to white can never be recovered.
  *
@@ -28,26 +28,39 @@ internal class ExposureDecision(cameraStepEv: Double) {
     /** Luma that would reach [NEAR_CLIP] if exposure rose by one level, less a margin. */
     val wouldClipLuma: Int = (BLACK + (NEAR_CLIP - BLACK) / levelGain - 5.0).toInt()
 
-    fun level(current: Int, centerMean: Double, nearClip: Double, wouldClip: Double): Int {
+    fun level(
+        current: Int, centerMean: Double, sceneMean: Double, nearClip: Double, wouldClip: Double
+    ): Int {
         // Mean the centre would have at the neutral level.
-        val neutralMean = BLACK + (centerMean - BLACK) * levelGain.pow(-current)
+        val neutralMean = neutralMean(centerMean, current)
         return when {
             // Too dark for the subject to be worth protecting the sky this much.
             current < 0 && neutralMean < DARKEST[-current] * 0.8 -> current + 1
             current > MIN_LEVEL && current <= 0 && nearClip > 0.05 &&
                 neutralMean > DARKEST[1 - current] -> current - 1
             current < 0 && wouldClip < 0.03 -> current + 1
-            current > 0 && (nearClip > 0.06 || neutralMean > DARK_SUBJECT + 8) -> 0
+            current > 0 && nearClip > 0.06 -> current - 1
+            // Higher levels are only for rooms and evenings that are dim all over.
+            current > 1 && (neutralMean(sceneMean, current) > DIM_SCENE + 10 ||
+                neutralMean > DARK_SUBJECT + 8) -> current - 1
+            current in 1 until MAX_LEVEL && neutralMean < DARK_SUBJECT &&
+                neutralMean(sceneMean, current) < DIM_SCENE && wouldClip < 0.04 -> current + 1
+            current == 1 && neutralMean > DARK_SUBJECT + 8 -> 0
             current == 0 && neutralMean < DARK_SUBJECT && wouldClip < 0.04 -> 1
             else -> current
         }
     }
 
+    private fun neutralMean(mean: Double, current: Int): Double =
+        BLACK + (mean - BLACK) * levelGain.pow(-current)
+
     companion object {
         private const val TARGET_EV = 1.0 / 3.0
         private const val BLACK = 16.0
         private const val DARK_SUBJECT = 90.0
+        private const val DIM_SCENE = 85.0
         private const val MIN_LEVEL = -2
+        private const val MAX_LEVEL = 3
         // Neutral centre brightness needed before going to level -1 and -2.
         private val DARKEST = doubleArrayOf(0.0, 62.0, 85.0)
         // Video-range YUV commonly tops out near 235, not 255.
@@ -87,6 +100,7 @@ internal class ExposureStabilityController(
             val histogram = IntArray(256)
             var centerSum = 0L
             var centerCount = 0
+            var sum = 0L
             var count = 0
 
             // Sample almost the full image, including sky and shaded foreground.
@@ -107,6 +121,7 @@ internal class ExposureStabilityController(
                         val value = (bytes.get(index).toInt() and 0xFF).coerceIn(0, 255)
                         histogram[value]++
                         count++
+                        sum += value
                         if (x in centerLeft until centerRight && y in centerTop until centerBottom) {
                             centerSum += value
                             centerCount++
@@ -122,7 +137,9 @@ internal class ExposureStabilityController(
             val nearClipFraction = fractionAtOrAbove(histogram, ExposureDecision.NEAR_CLIP, count)
             val wouldClipFraction = fractionAtOrAbove(histogram, decision.wouldClipLuma, count)
             val level = appliedLevel
-            val wanted = decision.level(level, centerMean, nearClipFraction, wouldClipFraction)
+            val wanted = decision.level(
+                level, centerMean, sum.toDouble() / count, nearClipFraction, wouldClipFraction
+            )
             if (wanted == level) {
                 candidateFrames = 0
             } else {
