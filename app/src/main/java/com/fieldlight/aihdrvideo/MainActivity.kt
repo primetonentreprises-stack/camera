@@ -26,6 +26,8 @@ import androidx.camera.core.ExtendableBuilder
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.media3.effect.Media3Effect
 import androidx.camera.video.FallbackStrategy
@@ -48,8 +50,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -58,6 +62,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
@@ -80,6 +86,7 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : ComponentActivity() {
@@ -181,6 +188,7 @@ class MainActivity : ComponentActivity() {
                     lookOn = lookOn,
                     lookAvailable = lookAvailable,
                     phoneInfo = phoneInfo,
+                    frameRate = { smartTone?.framesPerSecond ?: 0 },
                     onLookClick = { toggleLook() },
                     onRecordClick = { toggleRecording() },
                     onPermissionClick = { requestPermissionsIfNeeded() }
@@ -247,7 +255,12 @@ class MainActivity : ComponentActivity() {
 
         val previewStabilization = stabilize &&
             Preview.getPreviewCapabilities(info).isStabilizationSupported
-        val previewBuilder = Preview.Builder()
+        // Match the 16:9 recording, so the screen shows exactly what is filmed.
+        val previewBuilder = Preview.Builder().setResolutionSelector(
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .build()
+        )
         requestCaptureQuality(previewBuilder)
         if (previewStabilization) previewBuilder.setPreviewStabilizationEnabled(true)
         val preview = previewBuilder.build()
@@ -527,12 +540,20 @@ private fun VideoCameraScreen(
     lookOn: Boolean,
     lookAvailable: Boolean,
     phoneInfo: String,
+    frameRate: () -> Int,
     onLookClick: () -> Unit,
     onRecordClick: () -> Unit,
     onPermissionClick: () -> Unit
 ) {
     val context = LocalContext.current
     var showInfo by remember { mutableStateOf(false) }
+    var liveFrameRate by remember { mutableIntStateOf(0) }
+    LaunchedEffect(showInfo) {
+        while (showInfo) {
+            liveFrameRate = frameRate()
+            delay(1000)
+        }
+    }
     Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
         Box(Modifier.fillMaxSize()) {
             AndroidView(
@@ -550,12 +571,13 @@ private fun VideoCameraScreen(
 
             // Restrained top scrim keeps controls legible without covering the scene.
             Box(
-                Modifier.fillMaxWidth().height(150.dp).align(Alignment.TopCenter)
+                Modifier.fillMaxWidth().height(190.dp).align(Alignment.TopCenter)
                     .background(Brush.verticalGradient(listOf(Color(0xB8000000), Color.Transparent)))
             )
             Row(
                 Modifier.align(Alignment.TopCenter).fillMaxWidth()
-                    .padding(start = 20.dp, end = 20.dp, top = 24.dp),
+                    .statusBarsPadding()
+                    .padding(start = 20.dp, end = 20.dp, top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -607,7 +629,7 @@ private fun VideoCameraScreen(
 
             // Compact capture information, not fake controls.
             Row(
-                Modifier.align(Alignment.TopCenter).padding(top = 91.dp),
+                Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -637,7 +659,9 @@ private fun VideoCameraScreen(
             }
             if (showInfo) {
                 Text(
-                    phoneInfo.ifEmpty { "Camera is still starting" },
+                    if (phoneInfo.isEmpty()) "Camera is still starting"
+                    else if (liveFrameRate > 0) "$phoneInfo\nFrames per second now: $liveFrameRate"
+                    else phoneInfo,
                     color = Color.White,
                     fontSize = 14.sp,
                     lineHeight = 22.sp,
@@ -655,7 +679,8 @@ private fun VideoCameraScreen(
                             listOf(Color.Transparent, Color(0xD9000000), Color(0xF2050607))
                         )
                     )
-                    .padding(start = 22.dp, end = 22.dp, top = 54.dp, bottom = 28.dp),
+                    .navigationBarsPadding()
+                    .padding(start = 22.dp, end = 22.dp, top = 54.dp, bottom = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(13.dp)
             ) {
@@ -727,7 +752,7 @@ private fun VideoCameraScreen(
 
             if (isRecording) {
                 Row(
-                    Modifier.align(Alignment.TopEnd).padding(top = 145.dp, end = 20.dp)
+                    Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 108.dp, end = 20.dp)
                         .background(Color(0xAA000000), RoundedCornerShape(18.dp))
                         .padding(horizontal = 11.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,

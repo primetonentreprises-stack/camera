@@ -12,8 +12,8 @@ android {
         applicationId = "com.fieldlight.aihdrvideo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.6.0"
+        versionCode = 17
+        versionName = "1.6.1"
     }
 
     buildTypes {

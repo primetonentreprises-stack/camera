@@ -24,8 +24,32 @@ internal class SmartToneEffect : GlEffect {
     @Volatile
     var enabled = true
 
+    /** Frames drawn in the last full second, or 0 before the first second is up. */
+    @Volatile
+    var framesPerSecond = 0
+        private set
+
+    private var countedFrames = 0
+    private var countStartNanos = 0L
+
+    /** Called on the graphics thread for every frame. */
+    private fun countFrame() {
+        val now = System.nanoTime()
+        if (countStartNanos == 0L) countStartNanos = now
+        countedFrames++
+        val elapsed = now - countStartNanos
+        if (elapsed >= 1_000_000_000L) {
+            framesPerSecond = (countedFrames * 1e9 / elapsed).roundToInt()
+            countedFrames = 0
+            countStartNanos = now
+        }
+    }
+
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        SmartToneShaderProgram(context, useHdr) { if (enabled) 1f else 0f }
+        SmartToneShaderProgram(context, useHdr) {
+            countFrame()
+            if (enabled) 1f else 0f
+        }
 }
 
 private class SmartToneShaderProgram(
