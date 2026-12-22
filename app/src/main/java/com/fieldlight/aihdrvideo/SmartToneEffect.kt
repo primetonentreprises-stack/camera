@@ -123,29 +123,29 @@ private class SmartToneShaderProgram(
             smooth.setFloatsUniform("uTexel", texel)
             smooth.setSamplerTexIdUniform("uTexSampler", mapTextures[0], 0)
             smooth.setFloatUniform("uSolve", 1f)
-            draw(smooth, mapBuffers[1], mapWidth, mapHeight, mapUnit = 0)
+            draw(smooth, mapBuffers[1], mapWidth, mapHeight, packedInput = true)
             smooth.setSamplerTexIdUniform("uTexSampler", mapTextures[1], 0)
             smooth.setFloatUniform("uSolve", 0f)
-            draw(smooth, mapBuffers[2], mapWidth, mapHeight, mapUnit = 0)
+            draw(smooth, mapBuffers[2], mapWidth, mapHeight, packedInput = true)
 
             applyTone.use()
             applyTone.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
             applyTone.setSamplerTexIdUniform("uMapSampler", mapTextures[2], 1)
-            applyTone.setFloatsUniform("uMapSize", floatArrayOf(mapWidth.toFloat(), mapHeight.toFloat()))
+            applyTone.setFloatsUniform("uPixel", floatArrayOf(1f / frameWidth, 1f / frameHeight))
             applyTone.setFloatUniform("uStrength", strength())
-            draw(applyTone, output[0], frameWidth, frameHeight, mapUnit = 1)
+            draw(applyTone, output[0], frameWidth, frameHeight)
         } catch (e: GlUtil.GlException) {
             throw VideoFrameProcessingException(e, presentationTimeUs)
         }
     }
 
-    private fun draw(program: GlProgram, buffer: Int, width: Int, height: Int, mapUnit: Int = -1) {
+    private fun draw(program: GlProgram, buffer: Int, width: Int, height: Int, packedInput: Boolean = false) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, buffer)
         GLES20.glViewport(0, 0, width, height)
         program.bindAttributesAndUniforms()
-        if (mapUnit >= 0) {
-            // Map values are packed across channels and must never be blended by hardware.
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + mapUnit)
+        if (packedInput) {
+            // Values packed across channels must never be blended by hardware.
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             useNearestFiltering()
         }
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -203,6 +203,6 @@ private class SmartToneShaderProgram(
     }
 
     private companion object {
-        const val MAP_LONG_SIDE = 128f
+        const val MAP_LONG_SIDE = 96f
     }
 }

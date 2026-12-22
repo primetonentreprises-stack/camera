@@ -3,7 +3,9 @@ package com.fieldlight.aihdrvideo
 import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.util.Range
 import android.util.Size
 import android.net.Uri
 import android.os.Build
@@ -16,6 +18,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraEffect
@@ -26,8 +29,6 @@ import androidx.camera.core.ExtendableBuilder
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.media3.effect.Media3Effect
 import androidx.camera.video.FallbackStrategy
@@ -210,36 +211,49 @@ class MainActivity : ComponentActivity() {
         if (missing.isEmpty()) startCamera() else permissionLauncher.launch(missing.toTypedArray())
     }
 
-    private fun <T> requestCaptureQuality(builder: ExtendableBuilder<T>) {
-        // Unsupported modes are ignored by camera implementations.
+    /** Turns the phone's own sharpening off where it allows that. */
+    private fun edgeMode(info: CameraInfo): Int {
+        val modes = Camera2CameraInfo.from(info)
+            .getCameraCharacteristic(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        return if (modes?.contains(CaptureRequest.EDGE_MODE_OFF) == true) CaptureRequest.EDGE_MODE_OFF
+        else CaptureRequest.EDGE_MODE_FAST
+    }
+
+    /** A steady 30 frames per second, allowing 24 in dim light where offered. */
+    private fun steadyFrameRate(info: CameraInfo): Range<Int>? =
+        info.supportedFrameRateRanges
+            .filter { it.upper == 30 && it.lower >= 24 }
+            .minByOrNull { it.lower }
+
+    private fun <T> requestCaptureQuality(builder: ExtendableBuilder<T>, edgeMode: Int) {
+        // FAST modes never slow the camera down. The HIGH_QUALITY ones may, and
+        // their noise removal smears texture into flat patches.
         Camera2Interop.Extender(builder)
             // Kenya uses 50 Hz mains lighting; this reduces light flicker.
             .setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
             )
-            // Avoid aggressive ISP edge enhancement that can create coloured
-            // halos along rooflines, tree branches and other high-contrast edges.
-            .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+            .setCaptureRequestOption(CaptureRequest.EDGE_MODE, edgeMode)
             .setCaptureRequestOption(
                 CaptureRequest.NOISE_REDUCTION_MODE,
-                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST
             )
             .setCaptureRequestOption(
                 CaptureRequest.HOT_PIXEL_MODE,
-                CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+                CaptureRequest.HOT_PIXEL_MODE_FAST
             )
             .setCaptureRequestOption(
                 CaptureRequest.SHADING_MODE,
-                CaptureRequest.SHADING_MODE_HIGH_QUALITY
+                CaptureRequest.SHADING_MODE_FAST
             )
             .setCaptureRequestOption(
                 CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST
             )
             .setCaptureRequestOption(
                 CaptureRequest.TONEMAP_MODE,
-                CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+                CaptureRequest.TONEMAP_MODE_FAST
             )
     }
 
@@ -255,13 +269,11 @@ class MainActivity : ComponentActivity() {
 
         val previewStabilization = stabilize &&
             Preview.getPreviewCapabilities(info).isStabilizationSupported
-        // Match the 16:9 recording, so the screen shows exactly what is filmed.
-        val previewBuilder = Preview.Builder().setResolutionSelector(
-            ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-                .build()
-        )
-        requestCaptureQuality(previewBuilder)
+        val edgeMode = edgeMode(info)
+        val frameRate = steadyFrameRate(info)
+        val previewBuilder = Preview.Builder()
+        requestCaptureQuality(previewBuilder, edgeMode)
+        if (frameRate != null) previewBuilder.setTargetFrameRate(frameRate)
         if (previewStabilization) previewBuilder.setPreviewStabilizationEnabled(true)
         val preview = previewBuilder.build()
         previewView?.let { preview.setSurfaceProvider(it.surfaceProvider) }
@@ -275,7 +287,8 @@ class MainActivity : ComponentActivity() {
             )
             .build()
         val videoBuilder = VideoCapture.Builder(recorder)
-        requestCaptureQuality(videoBuilder)
+        requestCaptureQuality(videoBuilder, edgeMode)
+        if (frameRate != null) videoBuilder.setTargetFrameRate(frameRate)
         val videoStabilization = stabilize &&
             Recorder.getVideoCapabilities(info).isStabilizationSupported
         if (videoStabilization) videoBuilder.setVideoStabilizationEnabled(true)
@@ -365,6 +378,8 @@ class MainActivity : ComponentActivity() {
             "Full HD video: ${yesNo(Quality.FHD in sdr)}",
             "10-bit HDR video: ${yesNo(DynamicRange.HLG_10_BIT in video.supportedDynamicRanges)}",
             "Stabilisation in use: ${yesNo(stabilized)}",
+            "Phone sharpening: ${if (edgeMode(info) == CaptureRequest.EDGE_MODE_OFF) "off" else "cannot turn off"}",
+            "Frame rate range: ${steadyFrameRate(info)?.let { "${it.lower}-${it.upper}" } ?: "automatic"}",
             "Smart tone: ${if (lookAvailable) "available" else "not available"}"
         ).joinToString("\n")
     }
