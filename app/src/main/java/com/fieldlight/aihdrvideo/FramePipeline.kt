@@ -44,6 +44,7 @@ internal class FramePipeline(
     private val estimator = MotionEstimator(mapWidth, mapHeight)
     private val stabilizer = Stabilizer(mapWidth.toFloat(), mapHeight.toFloat())
     private val meter = SceneMeter(light)
+    private val evener = ExposureSmoother()
     private var fresh = true
     private var lastTimestamp = 0L
 
@@ -78,7 +79,11 @@ internal class FramePipeline(
         } else {
             tracking = false
         }
-        if (fresh) stabilizer.reset(stabilize)
+        if (fresh) {
+            stabilizer.reset(stabilize)
+            evener.reset()
+        }
+        evener.update(motion.brighter)
         stabilizer.update(motion, stabilize)
 
         val stepX = 2f / mapWidth
@@ -116,6 +121,8 @@ internal class FramePipeline(
         // Otherwise give back the crispness lost to zooming and noise removal.
         val soften = if (phoneSharpens) 0.6f * (1f - meter.dim) else if (canvases != null) -0.8f - 0.4f * meter.dim else -0.3f
         finish.value("uSoften", soften)
+        finish.value("uEven", evener.factor)
+        finish.value("uBacklit", meter.backlight)
         finish.value("uGain", meter.gain)
         finish.value("uLift", meter.lift)
         finish.value("uHold", meter.hold)

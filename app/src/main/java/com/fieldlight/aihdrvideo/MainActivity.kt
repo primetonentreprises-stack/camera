@@ -395,6 +395,7 @@ class MainActivity : ComponentActivity() {
         val sdr = video.getSupportedQualities(DynamicRange.SDR)
         fun yesNo(value: Boolean) = if (value) "yes" else "no"
         return listOf(
+            "App version ${packageManager.getPackageInfo(packageName, 0).versionName}",
             "${Build.MANUFACTURER} ${Build.MODEL}",
             "Android ${Build.VERSION.RELEASE}",
             "4K video: ${yesNo(Quality.UHD in sdr)}",

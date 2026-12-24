@@ -31,6 +31,7 @@ internal class SceneMeter(private val light: LightReading) {
     var hold = NORMAL_HOLD; private set
     var gain = 1f; private set
     var dim = 0f; private set
+    var backlight = 0f; private set
     private var started = false
 
     /** [luma] holds brightness from 0 to 255; [clean] says noise removal is running. */
@@ -58,6 +59,7 @@ internal class SceneMeter(private val light: LightReading) {
         started = true
         dim += ease * (dimNow - dim)
         gain += ease * (gainNow - gain)
+        backlight += ease * (backlit - backlight)
         // The dim-scene brightening already raises shadows, so add less on top.
         lift += ease * (NORMAL_LIFT * (1f - 0.7f * dimNow) + backlit * 0.45f - lift)
         hold += ease * (NORMAL_HOLD + backlit * 0.03f - hold)

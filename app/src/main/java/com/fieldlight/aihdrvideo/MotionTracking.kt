@@ -2,8 +2,11 @@ package com.fieldlight.aihdrvideo
 
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /** Movement from this frame to the previous one, in small-map pixels about the centre. */
@@ -12,7 +15,9 @@ internal class Motion(
     val y: Float,
     val rotation: Float,
     val scale: Float,
-    val reliable: Boolean
+    val reliable: Boolean,
+    /** How much brighter the same objects became since the previous frame; 0 is unchanged. */
+    val brighter: Float = 0f
 ) {
     companion object {
         val NONE = Motion(0f, 0f, 0f, 0f, false)
@@ -36,6 +41,8 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
     private val normal = DoubleArray(UNKNOWNS * (UNKNOWNS + 1))
     private val step = DoubleArray(UNKNOWNS)
     private val warp = DoubleArray(4) // x, y, rotation, scale
+    private var offset = 0.0 // brightness change, so an exposure jump does not break tracking
+    private val changes = IntArray(CHANGE_BINS)
     private var residual = 0.0
     private var agreeingShare = 0.0
 
@@ -59,6 +66,7 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
         }
 
         warp.fill(0.0)
+        offset = 0.0
         var spread = 60.0
         for (round in 0 until 7) {
             if (!refine(currentHalf, previousHalf, halfWidth, halfHeight, 1, spread)) return Motion.NONE
@@ -75,7 +83,45 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
         val plausible = abs(warp[0]) < width * 0.2 && abs(warp[1]) < height * 0.2 &&
             abs(warp[2]) < 0.12 && abs(warp[3]) < 0.12 && agreeingShare > 0.5
         if (!plausible) return Motion.NONE
-        return Motion(warp[0].toFloat(), warp[1].toFloat(), warp[2].toFloat(), warp[3].toFloat(), true)
+        return Motion(
+            warp[0].toFloat(), warp[1].toFloat(), warp[2].toFloat(), warp[3].toFloat(), true, brightnessChange()
+        )
+    }
+
+    /**
+     * Compares lined-up pixels and takes the middle answer, so moving objects do
+     * not count. Measured on the same curve the shader uses to undo it.
+     */
+    private fun brightnessChange(): Float {
+        changes.fill(0)
+        var count = 0
+        val centerX = (width - 1) / 2f
+        val centerY = (height - 1) / 2f
+        val a = (1.0 + warp[3]).toFloat()
+        val b = warp[2].toFloat()
+        for (y in 2 until height - 2 step 3) for (x in 2 until width - 2 step 3) {
+            val px = x - centerX
+            val py = y - centerY
+            val sx = (a * px - b * py + warp[0].toFloat() + centerX).roundToInt()
+            val sy = (b * px + a * py + warp[1].toFloat() + centerY).roundToInt()
+            if (sx < 0 || sy < 0 || sx >= width || sy >= height) continue
+            val now = current[y * width + x] / 255f
+            val before = previous[sy * width + sx] / 255f
+            if (now < 0.08f || before < 0.08f || now > 0.94f || before > 0.94f) continue
+            val change = ln(now * (1f - before) / (before * (1f - now)))
+            changes[((change + CHANGE_RANGE) / (2 * CHANGE_RANGE) * CHANGE_BINS).toInt().coerceIn(0, CHANGE_BINS - 1)]++
+            count++
+        }
+        if (count < 150) return 0f
+        var seen = 0
+        for (i in changes.indices) {
+            if (2 * (seen + changes[i]) >= count) {
+                val within = (count / 2f - seen) / changes[i]
+                return (i + within) / CHANGE_BINS * 2 * CHANGE_RANGE - CHANGE_RANGE
+            }
+            seen += changes[i]
+        }
+        return 0f
     }
 
     private fun refine(
@@ -88,6 +134,7 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
         val tx = warp[0].toFloat() + centerX
         val ty = warp[1].toFloat() + centerY
         val inverse = (1.0 / spread).toFloat()
+        val lighter = offset.toFloat()
         // Running totals in local variables: this loop is the heaviest work on the processor.
         var n00 = 0f; var n01 = 0f; var n02 = 0f; var n03 = 0f; var n04 = 0f; var n05 = 0f
         var n11 = 0f; var n12 = 0f; var n13 = 0f; var n14 = 0f; var n15 = 0f
@@ -117,7 +164,7 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
                     val bottomLeft = before[j + w]
                     val top = topLeft + fx * (before[j + 1] - topLeft)
                     val bottom = bottomLeft + fx * (before[j + w + 1] - bottomLeft)
-                    val error = here - (top + (sy - iy) * (bottom - top))
+                    val error = here - lighter - (top + (sy - iy) * (bottom - top))
                     val size = if (error < 0f) -error else error
                     val ratio = error * inverse
                     val inlier = 1f - ratio * ratio
@@ -162,6 +209,7 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
         // Turning and growing were solved per UNIT to keep the numbers balanced.
         warp[2] += step[2] * UNIT
         warp[3] += step[3] * UNIT
+        offset += step[4]
         return true
     }
 
@@ -194,6 +242,8 @@ internal class MotionEstimator(private val width: Int, private val height: Int) 
         const val UNKNOWNS = 5
         const val UNIT = 1f / 32f
         const val PER_UNIT = 32f
+        const val CHANGE_BINS = 512
+        const val CHANGE_RANGE = 1.5f
     }
 }
 
@@ -265,5 +315,29 @@ internal class Stabilizer(private val width: Float, private val height: Float) {
     private companion object {
         const val FULL_ZOOM = 1.12f
         const val MAX_TURN = 0.02f
+    }
+}
+
+/**
+ * Spreads sudden exposure swings over about a second. Turning toward the sun
+ * makes phone cameras darken in a jolt and often overshoot; this cancels the
+ * jolt and then lets go of the correction gradually.
+ */
+internal class ExposureSmoother {
+    private var correction = 0f
+
+    /** What to multiply brightness by, on the shader's brightening curve. */
+    val factor: Float get() = exp(correction)
+
+    fun reset() {
+        correction = 0f
+    }
+
+    fun update(brighter: Float) {
+        correction = ((correction - brighter) * RELEASE).coerceIn(-0.7f, 0.9f)
+    }
+
+    private companion object {
+        const val RELEASE = 0.965f
     }
 }

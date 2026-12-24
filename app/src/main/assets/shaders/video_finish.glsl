@@ -5,6 +5,8 @@ uniform FRAME_SAMPLER uFrame;
 uniform sampler2D uSurroundings;
 uniform highp vec2 uPixelDiagonal; // one diagonal video pixel, in frame coordinates
 uniform float uStrength;  // 0 = camera's own picture, 1 = full look
+uniform float uEven;      // cancels sudden exposure swings; 1 = none
+uniform float uBacklit;   // 1 when dark subjects stand against a bright sky
 uniform float uGain;      // overall brightening for dim scenes; 1 = none
 uniform float uLift;      // more for backlit scenes
 uniform float uHold;
@@ -26,6 +28,9 @@ void main() {
   vec2 weights = texture2D(uSurroundings, vPicture).rg;
   float base = clamp(weights.x * dot(source, LUMA) + weights.y, 0.0, 1.0);
 
+  source = source * uEven / (1.0 + (uEven - 1.0) * source);
+  base = base * uEven / (1.0 + (uEven - 1.0) * base);
+
   // Dim scenes: midtones rise most, the darkest areas little, so night still has
   // depth. Each colour follows the curve by itself, which brings objects under
   // coloured lamps back toward their real colour.
@@ -36,9 +41,12 @@ void main() {
 
   // Move the surroundings; fine detail rides along without being boosted.
   float dark = 1.0 - base;
-  float shift = uLift * base * dark * dark * dark - uHold * smoothstep(0.65, 1.0, base);
+  float dark3 = dark * dark * dark;
+  float shift = uLift * base * dark3 - uHold * smoothstep(0.65, 1.0, base);
+  // With the sun behind the scene, open up deep shade as well.
+  shift += 1.5 * uBacklit * base * dark3 * dark3 * dark;
   float newLuma = clamp(luma + shift, 0.0, 1.0);
-  float ratio = min(newLuma / max(luma, 0.004), 1.8);
+  float ratio = min(newLuma / max(luma, 0.004), 1.8 + 1.2 * uBacklit);
   vec3 color = source * ratio;
   newLuma = luma * ratio;
 
