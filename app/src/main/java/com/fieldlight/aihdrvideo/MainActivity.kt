@@ -87,6 +87,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalCamera2Interop::class)
@@ -290,6 +291,11 @@ class MainActivity : ComponentActivity() {
         val previewBuilder = Preview.Builder().setResolutionSelector(
             ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                // Offered any 4:3 size, CameraX picks it and crops it down to 9:16,
+                // which throws away a good part of the resolution.
+                .setResolutionFilter { sizes, _ ->
+                    sizes.filter { abs(it.width * 9 - it.height * 16) <= it.width / 2 }.ifEmpty { sizes }
+                }
                 .setResolutionStrategy(
                     ResolutionStrategy(
                         Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
@@ -356,8 +362,11 @@ class MainActivity : ComponentActivity() {
 
     /** Names the size really being recorded, not what the phone could do. */
     private fun showSize(size: Size) {
-        videoSize = size
-        val lines = minOf(size.width, size.height)
+        // Should the camera only offer other shapes, the recording is cropped to 9:16.
+        val long = maxOf(size.width, size.height)
+        val short = minOf(size.width, size.height)
+        val lines = minOf(short, long * 9 / 16)
+        videoSize = Size(minOf(long, lines * 16 / 9), lines)
         qualityLabel = when {
             lines >= 1080 -> "FHD"
             lines >= 720 -> "HD"
