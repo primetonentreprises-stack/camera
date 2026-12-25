@@ -22,9 +22,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
-          key: test-signing-key-v1
+          key: test-signing-key-v2
       - name: Build optimised APK
+        env:
+          ANDROID_USER_HOME: /home/runner/.android # where the reused key lives
         run: gradle assembleRelease
+      - name: Show who signed it
+        run: |
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs \
+            app/build/outputs/apk/release/app-release.apk | grep "SHA-256"
+          ls -l /home/runner/.android/debug.keystore
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

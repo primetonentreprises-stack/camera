@@ -53,7 +53,14 @@ internal class FramePipeline(
     private var tracking = false
 
     /** Works out everything about this frame; [draw] then shows it. */
-    fun prepare(cameraTexture: Int, matrix: FloatArray, timestamp: Long, level: ProcessingLevel, enabled: Boolean) {
+    fun prepare(
+        cameraTexture: Int,
+        matrix: FloatArray,
+        timestamp: Long,
+        level: ProcessingLevel,
+        enabled: Boolean,
+        exposure: ExposureStabilityController?
+    ) {
         val gap = timestamp - lastTimestamp
         lastTimestamp = timestamp
         if (gap !in 1L..250_000_000L) {
@@ -70,6 +77,7 @@ internal class FramePipeline(
         measure.draw(map.buffer, mapWidth, mapHeight)
         readBrightness()
         meter.update(luma, clean)
+        exposure?.measure(luma, mapWidth, mapHeight)
 
         var motion = Motion.NONE
         if (stabilize || clean) {
@@ -119,11 +127,12 @@ internal class FramePipeline(
         finish.value("uStrength", if (enabled) 1f else 0f)
         // Outlines only need softening where the phone draws them, and in good light.
         // Otherwise give back the crispness lost to zooming and noise removal.
-        val soften = if (phoneSharpens) 0.6f * (1f - meter.dim) else if (canvases != null) -0.8f - 0.4f * meter.dim else -0.3f
+        val soften = if (phoneSharpens) 0.6f * (1f - meter.dim) else if (canvases != null) -0.5f - 0.3f * meter.dim else -0.2f
         finish.value("uSoften", soften)
         finish.value("uEven", evener.factor)
         finish.value("uBacklit", meter.backlight)
         finish.value("uGain", meter.gain)
+        finish.value("uDim", meter.dim)
         finish.value("uLift", meter.lift)
         finish.value("uHold", meter.hold)
         finish.draw(0, width, height)

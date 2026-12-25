@@ -8,6 +8,7 @@ uniform float uStrength;  // 0 = camera's own picture, 1 = full look
 uniform float uEven;      // cancels sudden exposure swings; 1 = none
 uniform float uBacklit;   // 1 when dark subjects stand against a bright sky
 uniform float uGain;      // overall brightening for dim scenes; 1 = none
+uniform float uDim;       // 0 in daylight, 1 in a dim room
 uniform float uLift;      // more for backlit scenes
 uniform float uHold;
 uniform float uSoften;    // above 0 softens hard outlines, below 0 restores detail
@@ -49,6 +50,13 @@ void main() {
   float ratio = min(newLuma / max(luma, 0.004), 1.8 + 1.2 * uBacklit);
   vec3 color = source * ratio;
   newLuma = luma * ratio;
+
+  // Blue lamps overload one colour and smother detail. Indoors, share some of that
+  // light with the other colours, as the eye does. Daylight skies are left alone.
+  float neon = uDim * smoothstep(0.08, 0.45, color.b - max(color.r, color.g));
+  vec3 calm = color + vec3(0.42, 0.42, -0.10) * (color.b - max(color.r, color.g));
+  color = mix(color, calm, neon);
+  newLuma = dot(color, LUMA);
 
   // Lift muted colour, go easy on skin, and calm colour noise in deep shadow.
   float high = max(color.r, max(color.g, color.b));

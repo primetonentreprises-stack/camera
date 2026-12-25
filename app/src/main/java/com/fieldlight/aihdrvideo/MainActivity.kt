@@ -29,11 +29,11 @@ import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
 import androidx.camera.core.ExtendableBuilder
-import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -87,9 +87,6 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalCamera2Interop::class)
@@ -97,11 +94,8 @@ class MainActivity : ComponentActivity() {
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
     private var camera: Camera? = null
-    private lateinit var cameraExecutor: ExecutorService
     private var previewView: PreviewView? = null
     private var previewUseCase: Preview? = null
-    private var exposureAnalysis: ImageAnalysis? = null
-    private val exposureControllerRef = AtomicReference<ExposureStabilityController?>(null)
 
     private var recordingState by mutableStateOf(false)
     private var statusText by mutableStateOf("Starting camera…")
@@ -117,6 +111,9 @@ class MainActivity : ComponentActivity() {
     private var phoneInfo by mutableStateOf("")
 
     private var engine: VideoEngine? = null
+    private var videoSize by mutableStateOf<Size?>(null)
+    private var smallerVideo = false
+    private var shrinkWhenIdle = false
     private val light = LightReading()
     private val lightCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -186,7 +183,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        cameraExecutor = Executors.newSingleThreadExecutor()
         setContent {
             MaterialTheme {
                 VideoCameraScreen(
@@ -237,7 +233,15 @@ class MainActivity : ComponentActivity() {
             .filter { it.upper == 30 && it.lower >= 24 }
             .minByOrNull { it.lower }
 
-    private fun <T> requestCaptureQuality(builder: ExtendableBuilder<T>, edgeMode: Int) {
+    private fun <T> requestCaptureQuality(
+        builder: ExtendableBuilder<T>, edgeMode: Int, info: CameraInfo
+    ) {
+        // Asked of the camera directly. Asked through CameraX, a frame rate can make it
+        // choose a smaller picture.
+        steadyFrameRate(info)?.let {
+            Camera2Interop.Extender(builder)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+        }
         // FAST modes never slow the camera down. The HIGH_QUALITY ones may, and
         // their noise removal smears texture into flat patches.
         Camera2Interop.Extender(builder)
@@ -282,16 +286,19 @@ class MainActivity : ComponentActivity() {
         val previewStabilization = stabilize &&
             Preview.getPreviewCapabilities(info).isStabilizationSupported
         val edgeMode = edgeMode(info)
-        val frameRate = steadyFrameRate(info)
         // Tall 9:16, the same shape as the recording.
         val previewBuilder = Preview.Builder().setResolutionSelector(
             ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                    )
+                )
                 .build()
         )
-        requestCaptureQuality(previewBuilder, edgeMode)
+        requestCaptureQuality(previewBuilder, edgeMode, info)
         Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(lightCallback)
-        if (frameRate != null) previewBuilder.setTargetFrameRate(frameRate)
         if (previewStabilization) previewBuilder.setPreviewStabilizationEnabled(true)
         val preview = previewBuilder.build()
         previewView?.let { preview.setSurfaceProvider(it.surfaceProvider) }
@@ -300,34 +307,27 @@ class MainActivity : ComponentActivity() {
             .setAspectRatio(AspectRatio.RATIO_16_9)
             .setQualitySelector(
                 QualitySelector.fromOrderedList(
-                    listOf(Quality.FHD, Quality.HD, Quality.SD),
+                    if (smallerVideo) listOf(Quality.HD, Quality.SD)
+                    else listOf(Quality.FHD, Quality.HD, Quality.SD),
                     FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
                 )
             )
             .build()
         val videoBuilder = VideoCapture.Builder(recorder)
-        requestCaptureQuality(videoBuilder, edgeMode)
-        if (frameRate != null) videoBuilder.setTargetFrameRate(frameRate)
+        requestCaptureQuality(videoBuilder, edgeMode, info)
         val videoStabilization = stabilize &&
             Recorder.getVideoCapabilities(info).isStabilizationSupported
         if (videoStabilization) videoBuilder.setVideoStabilizationEnabled(true)
         val capture = videoBuilder.build()
 
-        val analysis = ImageAnalysis.Builder()
-            .setTargetResolution(Size(320, 240))
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .build()
-
         val group = UseCaseGroup.Builder()
             .addUseCase(preview)
             .addUseCase(capture)
-            .addUseCase(analysis)
         if (withLook) group.addEffect(createEngine(edgeMode != CaptureRequest.EDGE_MODE_OFF))
 
         val bound = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
         previewUseCase = preview
         videoCapture = capture
-        exposureAnalysis = analysis
         stabilized = previewStabilization || videoStabilization
         return bound
     }
@@ -336,7 +336,11 @@ class MainActivity : ComponentActivity() {
         lateinit var created: VideoEngine
         // Used by the automated test, whose emulator is too slow to stay at full.
         val holdFull = intent.getBooleanExtra("holdFullProcessing", false)
-        created = VideoEngine(applicationContext, holdFull, light, phoneSharpens) {
+        created = VideoEngine(
+            applicationContext, holdFull, light, phoneSharpens,
+            onSize = { size -> runOnUiThread { if (engine === created) showSize(size) } },
+            onTooHeavy = { runOnUiThread { if (engine === created) shrinkVideo() } }
+        ) {
             runOnUiThread {
                 // The graphics chip refused: carry on with the plain camera.
                 if (engine === created && !isDestroyed) {
@@ -348,6 +352,29 @@ class MainActivity : ComponentActivity() {
         created.enabled = lookOn
         engine = created
         return VideoEngineEffect(created)
+    }
+
+    /** Names the size really being recorded, not what the phone could do. */
+    private fun showSize(size: Size) {
+        videoSize = size
+        val lines = minOf(size.width, size.height)
+        qualityLabel = when {
+            lines >= 1080 -> "FHD"
+            lines >= 720 -> "HD"
+            else -> "${lines}p"
+        }
+    }
+
+    /** Last resort when Full HD is too much for the phone; never in the middle of a clip. */
+    private fun shrinkVideo() {
+        if (smallerVideo) return
+        if (activeRecording != null) {
+            shrinkWhenIdle = true
+            return
+        }
+        shrinkWhenIdle = false
+        smallerVideo = true
+        startCamera()
     }
 
     private fun releaseEngine() {
@@ -364,6 +391,7 @@ class MainActivity : ComponentActivity() {
         val load = engine?.load ?: return "Processing: not available"
         if (!lookOn) return "Processing: off"
         return listOfNotNull(
+            videoSize?.let { "Recording size: ${minOf(it.width, it.height)} x ${maxOf(it.width, it.height)}" },
             "Light: ISO ${light.iso}, ${"%.1f".format(light.millis)} ms".takeIf { light.iso > 0 },
             engine?.pictureReport?.ifEmpty { null },
             "Processing: ${load.level.label}",
@@ -398,8 +426,7 @@ class MainActivity : ComponentActivity() {
             "App version ${packageManager.getPackageInfo(packageName, 0).versionName}",
             "${Build.MANUFACTURER} ${Build.MODEL}",
             "Android ${Build.VERSION.RELEASE}",
-            "4K video: ${yesNo(Quality.UHD in sdr)}",
-            "Full HD video: ${yesNo(Quality.FHD in sdr)}",
+            "Full HD video: ${yesNo(Quality.FHD in sdr)}, 4K: ${yesNo(Quality.UHD in sdr)}",
             "10-bit HDR video: ${yesNo(DynamicRange.HLG_10_BIT in video.supportedDynamicRanges)}",
             "Phone's own stabilisation: ${yesNo(stabilized)}",
             "Phone sharpening: ${if (edgeMode(info) == CaptureRequest.EDGE_MODE_OFF) "off" else "cannot turn off"}",
@@ -412,29 +439,12 @@ class MainActivity : ComponentActivity() {
         future.addListener({
             try {
                 val boundCamera = bindBestAvailable(future.get())
-                val analysis = checkNotNull(exposureAnalysis)
                 camera = boundCamera
                 phoneInfo = describePhone(boundCamera.cameraInfo)
 
-                val supported = Recorder.getVideoCapabilities(boundCamera.cameraInfo)
-                    .getSupportedQualities(DynamicRange.SDR)
-                qualityLabel = when {
-                    Quality.FHD in supported -> "FHD"
-                    Quality.HD in supported -> "HD"
-                    Quality.SD in supported -> "SD"
-                    else -> null
-                }
-
                 if (boundCamera.cameraInfo.exposureState.isExposureCompensationSupported) {
-                    val controller = ExposureStabilityController(
-                        boundCamera,
-                        ContextCompat.getMainExecutor(this)
-                    )
-                    exposureControllerRef.set(controller)
-                    analysis.setAnalyzer(cameraExecutor, controller)
-                } else {
-                    exposureControllerRef.set(null)
-                    analysis.setAnalyzer(cameraExecutor) { image -> image.close() }
+                    engine?.exposure =
+                        ExposureStabilityController(boundCamera, ContextCompat.getMainExecutor(this))
                 }
                 cameraReady = true
                 showReady()
@@ -499,6 +509,7 @@ class MainActivity : ComponentActivity() {
                         finishing = false
                         keepScreenOn(false)
                         engine?.load?.recording = false
+                        if (shrinkWhenIdle) shrinkVideo()
                         when {
                             !event.hasError() -> {
                                 showReady()
@@ -560,10 +571,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         activeRecording?.stop()
-        exposureAnalysis?.clearAnalyzer()
-        exposureControllerRef.set(null)
         releaseEngine()
-        cameraExecutor.shutdown()
         super.onDestroy()
     }
 }

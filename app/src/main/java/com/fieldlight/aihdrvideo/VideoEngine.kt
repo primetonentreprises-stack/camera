@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.SurfaceOutput
@@ -34,6 +35,8 @@ internal class VideoEngine(
     holdFull: Boolean,
     private val light: LightReading,
     private val phoneSharpens: Boolean,
+    private val onSize: (Size) -> Unit,
+    private val onTooHeavy: () -> Unit,
     private val onFailure: (Throwable) -> Unit
 ) : SurfaceProcessor {
 
@@ -49,6 +52,7 @@ internal class VideoEngine(
     @Volatile var enabled = true
     val load = LoadGovernor(holdFull)
     @Volatile var pictureReport = ""; private set
+    @Volatile var exposure: ExposureStabilityController? = null
 
     init {
         // Android compiles code only once it has seen it run. Practising the movement
@@ -141,6 +145,7 @@ internal class VideoEngine(
                 surfaceOutput.close()
             }
             opened = Output(surfaceOutput, graphics().createWindow(surface)).also { outputs += it }
+            onSize(surfaceOutput.size)
         }
     }
 
@@ -174,7 +179,7 @@ internal class VideoEngine(
                 val pipeline = output.pipeline
                     ?: FramePipeline(context, size.width, size.height, light, phoneSharpens).also { output.pipeline = it }
                 output.source.updateTransformMatrix(output.matrix, streamMatrix)
-                pipeline.prepare(source.texture, output.matrix, timestamp, level, on)
+                pipeline.prepare(source.texture, output.matrix, timestamp, level, on, exposure)
                 pipeline.draw(source.texture, output.matrix, on)
                 pictureReport = pipeline.describe()
                 if (!core.show(output.window, timestamp)) {
@@ -184,6 +189,7 @@ internal class VideoEngine(
             }
             if (outputs.isNotEmpty() && on) {
                 load.frameDone(start, System.nanoTime(), maxOf(0, arrived - 1))
+                if (load.takeTooHeavy()) onTooHeavy()
             }
         }
     }

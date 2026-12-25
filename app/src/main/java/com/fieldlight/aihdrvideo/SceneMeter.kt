@@ -94,6 +94,11 @@ internal class LoadGovernor(private val holdFull: Boolean) {
     /** Why the last step down happened, for the info panel. */
     @Volatile var lastDrop = ""; private set
 
+    private var tooHeavy = false
+
+    /** True once when even the lightest processing is too much at this video size. */
+    fun takeTooHeavy(): Boolean = tooHeavy.also { tooHeavy = false }
+
     private var windowStart = 0L
     private var drawn = 0
     private var dropped = 0
@@ -130,6 +135,9 @@ internal class LoadGovernor(private val holdFull: Boolean) {
             lastDrop = "${level.label}: $busyMillis ms, $droppedPercent% dropped"
             change(level.ordinal - 1)
             patience = (patience * 2).coerceAtMost(LONGEST_WAIT)
+        } else if (strikes >= 4 && level.ordinal == 0 && !holdFull) {
+            strikes = 0
+            tooHeavy = true
         } else if (calm >= patience && level != ProcessingLevel.FULL && !recording) {
             change(level.ordinal + 1)
         }
