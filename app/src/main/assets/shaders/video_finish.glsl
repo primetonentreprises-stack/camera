@@ -54,7 +54,7 @@ void main() {
   // Blue lamps overload one colour and smother detail. Indoors, share some of that
   // light with the other colours, as the eye does. Daylight skies are left alone.
   float neon = uDim * smoothstep(0.08, 0.45, color.b - max(color.r, color.g));
-  vec3 calm = color + vec3(0.42, 0.42, -0.10) * (color.b - max(color.r, color.g));
+  vec3 calm = color + vec3(0.32, 0.46, -0.10) * (color.b - max(color.r, color.g));
   color = mix(color, calm, neon);
   newLuma = dot(color, LUMA);
 
